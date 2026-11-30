@@ -2,6 +2,26 @@
 
 All notable changes to build-forge will be documented here.
 
+## [Unreleased]
+
+### Added
+- **Native Antigravity plugin manifest** (`.antigravity-plugin/plugin.json`, schema v1, `suggestedPrompts`), passing `agy plugin validate . --strict` with 0 errors and 0 warnings.
+- **Canonical cross-agent build-runner protocol** (`skills/build/references/build-runner.md`) with harness-specific execution rules for Claude Code, Antigravity (`agy` CLI & App), and other harnesses, plus an explicit non-destructive behavioral contract.
+- **Standard-library `unittest` test suite** (`tests/`, Python 3.9+, runnable via `python3 -m unittest discover -s tests`) covering `google_maven_helper.py`, `gradle_plugin_helper.py`, plugin manifest parity, `claude-agents/build-runner.md` ↔ `skills/build/references/build-runner.md` body sync, skill/doc invariants, and `agy plugin validate . --strict` when `agy` is installed.
+
+### Changed
+- **`build-runner` layout and model:** moved Claude Code's typed agent from root `agents/build-runner.md` to `claude-agents/build-runner.md` (registered via `"agents": ["./claude-agents/build-runner.md"]` in `.claude-plugin/plugin.json`), kept its 32-entry `tools:` allowlist, switched `model` from `sonnet` to `haiku`, and removed the root `agents/` directory for Antigravity compatibility.
+- **Cross-agent `/build-forge:build` dispatch and graceful fallback:** `skills/build/SKILL.md` keeps strict typed dispatch in Claude Code, tries typed `spawn_subagent` with fallback on Grok, dispatches `invoke_subagent(TypeName: "self", Model: "flash", Role: "Build Runner")` with reactive async waiting (`WaitMsBeforeAsync`, `NotificationTimeoutSeconds`, `manage_task`) and `BypassSandbox: true` retry guidance in Antigravity, and falls back to a general-purpose subagent (or direct execution when no subagent tool exists) on Codex, OpenCode, and other hosts. Daemon Recovery adds Antigravity `BypassSandbox: true` and `schedule` timer guidance and escalation guidance for other sandboxed hosts.
+- **Defensive Zulu JDK lookup and instruction discovery:** `build-runner` checks `/usr/lib/jvm/zulu<VERSION>` via file-search/read tools (`/bin/java` or `/release`) and falls back to a matching existing `JAVA_HOME` / system `java` when absent instead of assuming Zulu paths; `build-runner` and `deps-update` inspect `AGENTS.md`, `GEMINI.md`, and `CLAUDE.md`.
+- **Cross-agent updater skills (`google-maven-updater`, `gradle-plugin-updater`, `deps-update`):** added `${CLAUDE_SKILL_DIR}` fallback resolution from `SKILL.md` (e.g. `<skills>`), Antigravity `BypassSandbox: true` and general sandbox escalation guidance for network errors, multi-harness `sonatype-mcp` tool conventions (`mcp__sonatype-mcp__*`, `# sonatype-mcp` / `call_mcp_tool`, `mcp__sonatype_mcp__*`, `sonatype-mcp__*` via `use_tool`), graceful skip when `sonatype-mcp` is not connected, bare and namespaced sibling skill references, and post-update verification via the `build` skill instead of direct `./gradlew build`.
+- **Documentation (`README.md`):** documented multi-host command conventions, install steps for Claude Code, Antigravity (CLI and App), Grok, Codex, and OpenCode / `~/.agents/skills/`, multi-harness `sonatype-mcp` and sandbox setup, `haiku` / `flash` runner configuration, and the `unittest` verification command.
+
+### Fixed
+- **`google_maven_helper.py` error discrimination and exit codes:** distinguishes HTTP 404 (`"not_found"`), non-404 HTTP errors (`"http"`), network/timeout/`HTTPException` errors (`"network"`), and XML parse errors (`"parse"`) via `"error_type"`, propagates errors in `groups` and `search` instead of reporting `"success": true, "total": 0` or misreporting network blocks as `"Group not found"`, and exits with code `1` on failures while still printing JSON to stdout.
+- **`gradle_plugin_helper.py` error discrimination and exit codes:** reports `"error_type"` (`"not_found"`, `"http"`, `"network"`, `"unexpected"`), classifies `TimeoutError`/`OSError`/`HTTPException` as `"network"`, and exits with code `1` whenever `"success"` is `false`.
+- **`deps-update` MCP version check ordering:** aligned Gradle (`2c`) and Maven (`2a`) dependency checks to call `getLatestComponentVersion` first as the version source of truth and treat `getRecommendedComponentVersions` as optional, avoiding missed updates when `toVersions` is empty.
+- **`gradle-plugin-updater` tool wording:** replaced legacy `view` / `str_replace` references with harness-agnostic wording.
+
 ## [0.3.0] - 2026-09-27
 
 ### Changed

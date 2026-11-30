@@ -490,6 +490,50 @@ class TestPluginStructure(unittest.TestCase):
             "Missing bare google-maven-updater reference in %s" % skill_file,
         )
 
+    def test_docs_reflect_cross_agent_support(self):
+        readme_path = REPO_ROOT / "README.md"
+        changelog_path = REPO_ROOT / "CHANGELOG.md"
+
+        self.assertTrue(readme_path.is_file(), "Missing README.md")
+        self.assertTrue(changelog_path.is_file(), "Missing CHANGELOG.md")
+
+        readme = readme_path.read_text(encoding="utf-8")
+        for marker in (
+            "agy plugin install",
+            "model: haiku",
+            "flash",
+            "python3 -m unittest discover -s tests",
+            "call_mcp_tool",
+            "~/.agents/skills/",
+            "claude-agents/build-runner.md",
+            "skills/build/references/build-runner.md",
+        ):
+            self.assertIn(marker, readme, "Missing %r in README.md" % (marker,))
+
+        self.assertNotIn(
+            "which Codex lacks, so deps-update skips its build check there",
+            readme,
+            "Outdated Codex build limitation claim still present in README.md",
+        )
+        self.assertNotIn(
+            "runs on `model: sonnet`",
+            readme,
+            "Outdated sonnet model claim still present in README.md",
+        )
+        self.assertIsNone(
+            re.search(r"(?<![a-zA-Z0-9_-])agents/build-runner\.md", readme),
+            "Stale root agents/build-runner.md reference still present in README.md",
+        )
+
+        changelog = changelog_path.read_text(encoding="utf-8")
+        headings = re.findall(r"^##\s+.+$", changelog, re.MULTILINE)
+        self.assertTrue(headings, "No release headings found in CHANGELOG.md")
+        self.assertEqual(
+            headings[0],
+            "## [Unreleased]",
+            "First release heading in CHANGELOG.md must be '## [Unreleased]'",
+        )
+
     def test_agy_plugin_validate_strict(self):
         if shutil.which("agy") is None:
             self.skipTest("agy not on PATH")
