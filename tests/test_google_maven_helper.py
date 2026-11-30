@@ -74,7 +74,7 @@ class TestGoogleMavenHelper(unittest.TestCase):
                 404,
                 "Not Found",
                 {},
-                None,
+                io.BytesIO(b""),
             )
             with patch.object(
                 self.helper.urllib.request, "urlopen", side_effect=err_404
@@ -83,6 +83,7 @@ class TestGoogleMavenHelper(unittest.TestCase):
 
             self.assertIs(result["success"], False)
             self.assertEqual(result["error_type"], "not_found")
+            self.assertTrue(err_404.fp.closed)
 
         with self.subTest("http.client.IncompleteRead"):
             with patch.object(
@@ -142,7 +143,7 @@ class TestGoogleMavenHelper(unittest.TestCase):
                 404,
                 "Not Found",
                 {},
-                None,
+                io.BytesIO(b""),
             )
             with patch.object(
                 self.helper.urllib.request, "urlopen", side_effect=err_404
@@ -152,6 +153,7 @@ class TestGoogleMavenHelper(unittest.TestCase):
             self.assertIs(result["success"], False)
             self.assertEqual(result["error_type"], "not_found")
             self.assertIn("Group not found", result["error"])
+            self.assertTrue(err_404.fp.closed)
 
         with self.subTest("http 503"):
             err_503 = urllib.error.HTTPError(
@@ -159,7 +161,7 @@ class TestGoogleMavenHelper(unittest.TestCase):
                 503,
                 "Service Unavailable",
                 {},
-                None,
+                io.BytesIO(b""),
             )
             with patch.object(
                 self.helper.urllib.request, "urlopen", side_effect=err_503
@@ -169,6 +171,7 @@ class TestGoogleMavenHelper(unittest.TestCase):
             self.assertIs(result["success"], False)
             self.assertEqual(result["error_type"], "http")
             self.assertIn("503", result["error"])
+            self.assertTrue(err_503.fp.closed)
 
     def test_artifacts_network_error_does_not_report_group_not_found(self):
         with patch.object(
@@ -306,6 +309,71 @@ class TestGoogleMavenHelper(unittest.TestCase):
             payload = json.loads(stdout.getvalue())
             self.assertIs(payload["success"], True)
             self.assertEqual(payload["latest_version"], "1.10.1")
+
+        with self.subTest("latest --include-prerelease success"):
+            xml_body = (
+                b"<androidx.core>"
+                b'<core-ktx versions="1.9.0,1.10.1,1.11.0-alpha01"/>'
+                b"</androidx.core>"
+            )
+            stdout = io.StringIO()
+            with ExitStack() as stack:
+                stack.enter_context(
+                    patch.object(
+                        sys,
+                        "argv",
+                        [
+                            "google_maven_helper.py",
+                            "latest",
+                            "androidx.core",
+                            "core-ktx",
+                            "--include-prerelease",
+                        ],
+                    )
+                )
+                stack.enter_context(
+                    patch.object(
+                        self.helper.urllib.request,
+                        "urlopen",
+                        return_value=make_urlopen_response(xml_body),
+                    )
+                )
+                stack.enter_context(redirect_stdout(stdout))
+                try:
+                    self.helper.main()
+                except SystemExit as exc:
+                    self.assertEqual(exc.code, 0)
+
+            payload = json.loads(stdout.getvalue())
+            self.assertIs(payload["success"], True)
+            self.assertIs(payload["stable_only"], False)
+            self.assertEqual(payload["latest_version"], "1.11.0-alpha01")
+
+        usage_error_cases = (
+            ("no command", ["google_maven_helper.py"], "No command provided"),
+            ("search missing term", ["google_maven_helper.py", "search"], "Search term required"),
+            ("artifacts missing group", ["google_maven_helper.py", "artifacts"], "Group name required"),
+            ("versions missing args", ["google_maven_helper.py", "versions"], "Group and artifact required"),
+            ("versions missing artifact", ["google_maven_helper.py", "versions", "androidx.core"], "Group and artifact required"),
+            ("latest missing args", ["google_maven_helper.py", "latest"], "Group and artifact required"),
+            ("latest missing artifact", ["google_maven_helper.py", "latest", "androidx.core"], "Group and artifact required"),
+            ("unknown command", ["google_maven_helper.py", "bogus"], "Unknown command: bogus"),
+        )
+        for label, argv, expected_error in usage_error_cases:
+            with self.subTest(usage=label):
+                stdout = io.StringIO()
+                with ExitStack() as stack:
+                    stack.enter_context(patch.object(sys, "argv", argv))
+                    stack.enter_context(redirect_stdout(stdout))
+                    with self.assertRaises(SystemExit) as ctx:
+                        self.helper.main()
+
+                self.assertEqual(ctx.exception.code, 1)
+                payload = json.loads(stdout.getvalue())
+                self.assertIs(payload["success"], False)
+                self.assertEqual(payload["error"], expected_error)
+                if label == "no command":
+                    self.assertIn("usage", payload)
 
         for argv in (
             ["google_maven_helper.py", "groups"],

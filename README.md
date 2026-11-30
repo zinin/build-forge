@@ -150,21 +150,23 @@ settings (the background-build polling protocol relies on Claude Code ≥ 2.1.21
 
 ### Antigravity (`agy` CLI and App)
 
-- **Terminal sandbox (`BypassSandbox: true`)** — the default sandbox blocks outbound
-  network and paths outside the workspace and `/tmp`:
+- **Terminal sandbox (`BypassSandbox: true`)** — when terminal sandboxing is active
+  (`BypassSandbox` is exposed), the default sandbox blocks outbound network, host PIDs,
+  and paths outside the workspace and `/tmp`:
   - **Try sandboxed first, then retry with `BypassSandbox: true`** (keeping `toolSummary`
     identical) when builds need `~/.gradle`, `~/.m2`, external JDKs, Gradle daemon
-    sockets, or network dependency downloads; when updater helper scripts fail with
-    `"error_type": "network"` fetching `dl.google.com` or `plugins.gradle.org`; or when
-    `build-runner` diagnostics (`ps`, `jps`, `jstack`) cannot see host daemons outside
-    the sandbox.
-  - **Run with `BypassSandbox: true` directly** in the main-session Daemon Recovery
-    Procedure (`jps`, `./gradlew --stop`, `ps`, `kill`, `jstack`) so host daemons
-    outside the sandbox are visible and signalable.
+    sockets, or network dependency downloads, or when updater helper scripts fail with
+    `"error_type": "network"` fetching `dl.google.com` or `plugins.gradle.org`.
+  - **Run with `BypassSandbox: true` directly** for `build-runner` Gradle lock diagnostics
+    (`ps`, `jps`, `jstack`) and the main-session Daemon Recovery Procedure (`jps`,
+    `./gradlew --stop`, `ps`, `kill`, `jstack`) so host daemons outside the sandbox are
+    visible and signalable (a sandboxed `ps` hides live host PIDs and must never be used
+    to classify a lock owner as dead).
 - **Async builds & cooldowns** — `build-runner` runs builds via `run_command` with
   `WaitMsBeforeAsync: 10000` and `NotificationTimeoutSeconds: 600`, waits reactively
-  without shell `sleep` polling, and inspects progress via `manage_task`; Daemon Recovery
-  uses `schedule` timers for its 15 s / 20 s cooldown pauses.
+  without shell `sleep` polling, inspects progress via `manage_task`, and schedules a
+  follow-up `schedule` timer if still running after the first 600 s notification; Daemon
+  Recovery uses `schedule` timers for its 15 s / 20 s cooldown pauses.
 
 ### Codex
 

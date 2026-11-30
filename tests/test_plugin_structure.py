@@ -240,6 +240,21 @@ class TestPluginStructure(unittest.TestCase):
         self.assertIn("manage_task", text)
         self.assertIn("BypassSandbox: true", text)
         self.assertIn("schedule", text)
+        self.assertIn("TimerCondition", text)
+        self.assertNotIn("only if another status check is needed", text)
+        self.assertNotIn("BypassSandbox: false", text)
+        self.assertIn("omit `BypassSandbox`", text)
+        self.assertIn(
+            "terminal sandboxing is active (`BypassSandbox` is exposed)", text
+        )
+
+        # Anti-false-dead sandboxed ps rule for Gradle lock diagnostics
+        self.assertIn(
+            "never classify an Owner PID as dead from a sandboxed `ps`", text
+        )
+        self.assertNotIn(
+            "if sandboxed `ps`/`jps`/`jstack` cannot see host daemons", text
+        )
 
         # Project instruction discovery
         for filename in ("AGENTS.md", "GEMINI.md", "CLAUDE.md"):
@@ -311,6 +326,10 @@ class TestPluginStructure(unittest.TestCase):
 
         # Daemon Recovery cross-agent guidance
         self.assertIn("BypassSandbox: true", text)
+        self.assertNotIn("BypassSandbox: false", text)
+        self.assertIn(
+            "terminal sandboxing is active (`BypassSandbox` is exposed)", text
+        )
         self.assertIn("schedule", text)
         self.assertIn("DurationSeconds: 15", text)
         self.assertIn("DurationSeconds: 20", text)
@@ -524,6 +543,23 @@ class TestPluginStructure(unittest.TestCase):
             re.search(r"(?<![a-zA-Z0-9_-])agents/build-runner\.md", readme),
             "Stale root agents/build-runner.md reference still present in README.md",
         )
+        self.assertNotIn(
+            "cannot see host daemons outside",
+            readme,
+            "README.md must not instruct retrying build-runner ps/jps/jstack after sandbox",
+        )
+        direct_bypass_marker = "**Run with `BypassSandbox: true` directly**"
+        self.assertIn(direct_bypass_marker, readme)
+        direct_idx = readme.index(direct_bypass_marker)
+        direct_end = readme.find("\n- ", direct_idx)
+        direct_bullet = readme[direct_idx:] if direct_end == -1 else readme[direct_idx:direct_end]
+        for tool in ("`ps`", "`jps`", "`jstack`"):
+            self.assertIn(
+                tool,
+                direct_bullet,
+                "Missing %s in direct BypassSandbox bullet of README.md" % (tool,),
+            )
+        self.assertIn("build-runner", direct_bullet)
 
         changelog = changelog_path.read_text(encoding="utf-8")
         headings = re.findall(r"^##\s+.+$", changelog, re.MULTILINE)
