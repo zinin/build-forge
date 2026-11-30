@@ -1,0 +1,243 @@
+import http.client
+import importlib.util
+import io
+import json
+import os
+import pathlib
+import sys
+import tempfile
+import unittest
+import urllib.error
+from contextlib import ExitStack, redirect_stdout
+from unittest.mock import MagicMock, patch
+
+HELPER_PATH = (
+    pathlib.Path(__file__).resolve().parent.parent
+    / "skills"
+    / "gradle-plugin-updater"
+    / "scripts"
+    / "gradle_plugin_helper.py"
+)
+
+
+def load_helper():
+    spec = importlib.util.spec_from_file_location("gradle_plugin_helper", HELPER_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def make_urlopen_response(html: str):
+    response = MagicMock()
+    response.__enter__.return_value = response
+    response.__exit__.return_value = False
+    response.read.return_value = html.encode("utf-8")
+    return response
+
+
+class TestGradlePluginHelper(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.helper = load_helper()
+
+    def test_search_plugins_parses_unique_ids(self):
+        html = (
+            '<html><body>'
+            '<a href="/plugin/org.liquibase.gradle">Liquibase</a>'
+            '<a href="/plugin/org.liquibase.gradle">Liquibase duplicate</a>'
+            '<a href="/plugin/org.liquibase.gradle/version/2.2.0">2.2.0</a>'
+            '</body></html>'
+        )
+        with patch.object(
+            self.helper, "urlopen", return_value=make_urlopen_response(html)
+        ):
+            result = self.helper.search_plugins("liquibase")
+
+        self.assertIs(result["success"], True)
+        self.assertEqual(
+            result["plugins"],
+            [
+                {
+                    "id": "org.liquibase.gradle",
+                    "url": "https://plugins.gradle.org/plugin/org.liquibase.gradle",
+                }
+            ],
+        )
+
+    def test_get_plugin_versions_parses_links_and_latest_tag(self):
+        html = (
+            '<html><body>'
+            '<p id="plugin-id-version">3.0.2</p>'
+            '<a href="/plugin/org.liquibase.gradle/3.0.1">3.0.1</a>'
+            '</body></html>'
+        )
+        with patch.object(
+            self.helper, "urlopen", return_value=make_urlopen_response(html)
+        ):
+            result = self.helper.get_plugin_versions("org.liquibase.gradle")
+
+        self.assertIs(result["success"], True)
+        self.assertEqual(result["latest_version"], "3.0.2")
+        self.assertEqual(result["versions"][:2], ["3.0.2", "3.0.1"])
+
+    def test_versions_error_types_404_500_network_timeout_unexpected(self):
+        url = "https://plugins.gradle.org/plugin/org.liquibase.gradle"
+        cases = [
+            (
+                "not_found",
+                urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b"")),
+                "not_found",
+            ),
+            (
+                "http_500",
+                urllib.error.HTTPError(
+                    url, 500, "Internal Server Error", {}, io.BytesIO(b"")
+                ),
+                "http",
+            ),
+            ("url_error", urllib.error.URLError("DNS error"), "network"),
+            ("timeout", TimeoutError("timed out"), "network"),
+            (
+                "incomplete_read",
+                http.client.IncompleteRead(b"partial"),
+                "network",
+            ),
+            ("unexpected", RuntimeError("boom"), "unexpected"),
+        ]
+        for label, exc, expected_type in cases:
+            with self.subTest(label=label):
+                with patch.object(self.helper, "urlopen", side_effect=exc):
+                    result = self.helper.get_plugin_versions("org.liquibase.gradle")
+
+                self.assertIs(result["success"], False)
+                self.assertEqual(result.get("error_type"), expected_type)
+
+    def test_search_error_types(self):
+        url = "https://plugins.gradle.org/search?term=liquibase"
+        cases = [
+            (
+                "not_found",
+                urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b"")),
+                "not_found",
+            ),
+            (
+                "http_500",
+                urllib.error.HTTPError(
+                    url, 500, "Internal Server Error", {}, io.BytesIO(b"")
+                ),
+                "http",
+            ),
+            ("url_error", urllib.error.URLError("DNS error"), "network"),
+            ("timeout", TimeoutError("timed out"), "network"),
+            (
+                "incomplete_read",
+                http.client.IncompleteRead(b"partial"),
+                "network",
+            ),
+            ("unexpected", RuntimeError("boom"), "unexpected"),
+        ]
+        for label, exc, expected_type in cases:
+            with self.subTest(label=label):
+                with patch.object(self.helper, "urlopen", side_effect=exc):
+                    result = self.helper.search_plugins("liquibase")
+
+                self.assertIs(result["success"], False)
+                self.assertEqual(result.get("error_type"), expected_type)
+
+    def test_find_gradle_files_excludes_ignored_dirs(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            (root / "build.gradle.kts").write_text("", encoding="utf-8")
+            (root / "app").mkdir()
+            (root / "app" / "build.gradle").write_text("", encoding="utf-8")
+
+            for ignored in (".git", ".gradle", "build", "node_modules"):
+                ignored_dir = root / ignored
+                ignored_dir.mkdir()
+                (ignored_dir / "build.gradle").write_text("", encoding="utf-8")
+
+            found = self.helper.find_gradle_files(tmpdir)
+
+        rel_found = sorted(os.path.relpath(p, tmpdir) for p in found)
+        self.assertEqual(rel_found, ["app/build.gradle", "build.gradle.kts"])
+
+    def test_cli_exits_nonzero_on_failure_and_zero_on_success(self):
+        with self.subTest("versions URLError"):
+            stdout = io.StringIO()
+            with ExitStack() as stack:
+                stack.enter_context(
+                    patch.object(
+                        sys,
+                        "argv",
+                        ["gradle_plugin_helper.py", "versions", "org.liquibase.gradle"],
+                    )
+                )
+                stack.enter_context(
+                    patch.object(
+                        self.helper,
+                        "urlopen",
+                        side_effect=urllib.error.URLError("Network is unreachable"),
+                    )
+                )
+                stack.enter_context(redirect_stdout(stdout))
+                with self.assertRaises(SystemExit) as ctx:
+                    self.helper.main()
+
+            self.assertEqual(ctx.exception.code, 1)
+            payload = json.loads(stdout.getvalue())
+            self.assertIs(payload["success"], False)
+            self.assertEqual(payload.get("error_type"), "network")
+
+        with self.subTest("missing argument"):
+            stdout = io.StringIO()
+            with ExitStack() as stack:
+                stack.enter_context(
+                    patch.object(sys, "argv", ["gradle_plugin_helper.py", "versions"])
+                )
+                stack.enter_context(redirect_stdout(stdout))
+                with self.assertRaises(SystemExit) as ctx:
+                    self.helper.main()
+
+            self.assertEqual(ctx.exception.code, 1)
+            payload = json.loads(stdout.getvalue())
+            self.assertIs(payload["success"], False)
+
+        with self.subTest("unknown command"):
+            stdout = io.StringIO()
+            with ExitStack() as stack:
+                stack.enter_context(
+                    patch.object(sys, "argv", ["gradle_plugin_helper.py", "bogus"])
+                )
+                stack.enter_context(redirect_stdout(stdout))
+                with self.assertRaises(SystemExit) as ctx:
+                    self.helper.main()
+
+            self.assertEqual(ctx.exception.code, 1)
+            payload = json.loads(stdout.getvalue())
+            self.assertIs(payload["success"], False)
+
+        with self.subTest("find-files success"):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                (pathlib.Path(tmpdir) / "build.gradle").write_text("", encoding="utf-8")
+                stdout = io.StringIO()
+                with ExitStack() as stack:
+                    stack.enter_context(
+                        patch.object(
+                            sys,
+                            "argv",
+                            ["gradle_plugin_helper.py", "find-files", tmpdir],
+                        )
+                    )
+                    stack.enter_context(redirect_stdout(stdout))
+                    try:
+                        self.helper.main()
+                    except SystemExit as exc:
+                        self.assertEqual(exc.code, 0)
+
+                payload = json.loads(stdout.getvalue())
+                self.assertIs(payload["success"], True)
+                self.assertEqual(payload["count"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

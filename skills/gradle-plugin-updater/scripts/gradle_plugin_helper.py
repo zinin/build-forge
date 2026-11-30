@@ -3,6 +3,7 @@
 Helper script for working with Gradle plugins via plugins.gradle.org
 """
 
+import http.client
 import sys
 import json
 import re
@@ -71,6 +72,52 @@ class PluginSearchParser(HTMLParser):
                     self.plugins.append({'id': plugin_id, 'url': f'https://plugins.gradle.org{href}'})
 
 
+def _fetch_html(url):
+    """Fetch HTML text from URL using a browser-like User-Agent."""
+    req = Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+    with urlopen(req, timeout=10) as response:
+        return response.read().decode('utf-8')
+
+
+def _run_plugin_request(context_fields, fn):
+    """Execute fn() and classify HTTP, network, and unexpected failures."""
+    try:
+        return fn()
+    except HTTPError as e:
+        try:
+            code = e.code
+            reason = e.reason
+        finally:
+            e.close()
+        return {
+            'success': False,
+            'error_type': 'not_found' if code == 404 else 'http',
+            'error': f'HTTP error {code}: {reason}',
+            **context_fields,
+        }
+    except URLError as e:
+        return {
+            'success': False,
+            'error_type': 'network',
+            'error': f'URL error: {e.reason}',
+            **context_fields,
+        }
+    except (TimeoutError, OSError, http.client.HTTPException) as e:
+        return {
+            'success': False,
+            'error_type': 'network',
+            'error': f'Network error: {e}',
+            **context_fields,
+        }
+    except Exception as e:
+        return {
+            'success': False,
+            'error_type': 'unexpected',
+            'error': f'Unexpected error: {str(e)}',
+            **context_fields,
+        }
+
+
 def search_plugins(search_term):
     """
     Search for Gradle plugins
@@ -81,13 +128,10 @@ def search_plugins(search_term):
     Returns:
         List of matching plugins with their IDs and URLs
     """
-    try:
+    def _run():
         encoded_term = quote(search_term)
         url = f'https://plugins.gradle.org/search?term={encoded_term}'
-
-        req = Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-        with urlopen(req, timeout=10) as response:
-            html = response.read().decode('utf-8')
+        html = _fetch_html(url)
 
         parser = PluginSearchParser()
         parser.feed(html)
@@ -99,24 +143,7 @@ def search_plugins(search_term):
             'plugins': parser.plugins
         }
 
-    except HTTPError as e:
-        return {
-            'success': False,
-            'error': f'HTTP error {e.code}: {e.reason}',
-            'search_term': search_term
-        }
-    except URLError as e:
-        return {
-            'success': False,
-            'error': f'URL error: {e.reason}',
-            'search_term': search_term
-        }
-    except Exception as e:
-        return {
-            'success': False,
-            'error': f'Unexpected error: {str(e)}',
-            'search_term': search_term
-        }
+    return _run_plugin_request({'search_term': search_term}, _run)
 
 
 def get_plugin_versions(plugin_id):
@@ -129,12 +156,9 @@ def get_plugin_versions(plugin_id):
     Returns:
         Dictionary with version information
     """
-    try:
+    def _run():
         url = f'https://plugins.gradle.org/plugin/{plugin_id}'
-
-        req = Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-        with urlopen(req, timeout=10) as response:
-            html = response.read().decode('utf-8')
+        html = _fetch_html(url)
 
         parser = PluginVersionParser(plugin_id)
         parser.feed(html)
@@ -161,24 +185,7 @@ def get_plugin_versions(plugin_id):
             'total_versions': len(parser.versions)
         }
 
-    except HTTPError as e:
-        return {
-            'success': False,
-            'error': f'HTTP error {e.code}: {e.reason}',
-            'plugin_id': plugin_id
-        }
-    except URLError as e:
-        return {
-            'success': False,
-            'error': f'URL error: {e.reason}',
-            'plugin_id': plugin_id
-        }
-    except Exception as e:
-        return {
-            'success': False,
-            'error': f'Unexpected error: {str(e)}',
-            'plugin_id': plugin_id
-        }
+    return _run_plugin_request({'plugin_id': plugin_id}, _run)
 
 
 def find_gradle_files(start_path='.'):
@@ -251,6 +258,8 @@ def main():
         }
 
     print(json.dumps(result, indent=2))
+    if not result.get('success'):
+        sys.exit(1)
 
 
 if __name__ == '__main__':
