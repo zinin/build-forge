@@ -177,9 +177,9 @@ Preferred Zulu JDK locations by major version:
 | 25 | `/usr/lib/jvm/zulu25` |
 
 Resolve `JAVA_HOME` defensively before running build commands:
-1. Check whether `/usr/lib/jvm/zulu<VERSION>/bin/java` exists using file-search or file-read tools — never run unlisted shell commands like `ls` or `test` (so restricted allowlists such as Claude Code's remain respected).
-2. If `/usr/lib/jvm/zulu<VERSION>/bin/java` exists: export `JAVA_HOME=/usr/lib/jvm/zulu<VERSION>` in all Gradle and Maven commands below.
-3. If `/usr/lib/jvm/zulu<VERSION>/bin/java` does NOT exist: check `java -version` (or an already-configured `JAVA_HOME`). If its major version matches the required major version, run the build command without overriding `JAVA_HOME`. Otherwise, report `BUILD FAILED` naming the required JDK major version and noting that `/usr/lib/jvm/zulu<VERSION>` was not found (never install a JDK).
+1. Check whether `/usr/lib/jvm/zulu<VERSION>/bin/java` exists using a file-search tool (e.g., `Glob`), or read the plain-text `/usr/lib/jvm/zulu<VERSION>/release` file with a file-read tool — never attempt to text-read the `bin/java` binary itself and never run unlisted shell commands like `ls` or `test` (so restricted allowlists such as Claude Code's remain respected).
+2. If the Zulu JDK exists at `/usr/lib/jvm/zulu<VERSION>`: export `JAVA_HOME=/usr/lib/jvm/zulu<VERSION>` in all Gradle and Maven commands below.
+3. If `/usr/lib/jvm/zulu<VERSION>` does NOT exist: check `java -version` (or an already-configured `JAVA_HOME`). If its major version matches the required major version, run the build command without overriding `JAVA_HOME`. Otherwise, report `BUILD FAILED` naming the required JDK major version and noting that `/usr/lib/jvm/zulu<VERSION>` was not found (never install a JDK).
 
 ---
 

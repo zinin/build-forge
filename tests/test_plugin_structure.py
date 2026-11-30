@@ -53,6 +53,26 @@ SHARED_MANIFEST_FIELDS = (
     "keywords",
 )
 
+ANTIGRAVITY_V1_ALLOWED_KEYS = frozenset(
+    {
+        "$schema",
+        "name",
+        "displayName",
+        "description",
+        "version",
+        "disabled",
+        "logo",
+        "suggestedPrompts",
+        "skills",
+        "author",
+        "homepage",
+        "repository",
+        "license",
+        "keywords",
+        "extensions",
+    }
+)
+
 
 def split_frontmatter(text: str) -> Tuple[Dict[str, str], str]:
     """Split leading YAML frontmatter (`---\\n...\\n---\\n`) from Markdown body."""
@@ -60,7 +80,7 @@ def split_frontmatter(text: str) -> Tuple[Dict[str, str], str]:
         raise ValueError("Missing opening YAML frontmatter delimiter '---\\n'")
 
     closing_marker = "\n---\n"
-    end_idx = text.find(closing_marker, 4)
+    end_idx = text.find(closing_marker, 3)
     if end_idx == -1:
         if text.endswith("\n---"):
             end_idx = len(text) - 4
@@ -72,7 +92,7 @@ def split_frontmatter(text: str) -> Tuple[Dict[str, str], str]:
         if body.startswith("\n"):
             body = body[1:]
 
-    frontmatter_block = text[4:end_idx]
+    frontmatter_block = text[4 : max(4, end_idx)]
     metadata = {}  # type: Dict[str, str]
     for raw_line in frontmatter_block.splitlines():
         line = raw_line.strip()
@@ -94,6 +114,11 @@ def split_frontmatter(text: str) -> Tuple[Dict[str, str], str]:
 
 
 class TestPluginStructure(unittest.TestCase):
+    def test_split_frontmatter_empty_block(self):
+        self.assertEqual(split_frontmatter("---\n---\nbody"), ({}, "body"))
+        self.assertEqual(split_frontmatter("---\n---\n\nbody"), ({}, "body"))
+        self.assertEqual(split_frontmatter("---\n---"), ({}, ""))
+
     def test_manifests_match_and_valid(self):
         claude_path = REPO_ROOT / ".claude-plugin" / "plugin.json"
         agy_path = REPO_ROOT / ".antigravity-plugin" / "plugin.json"
@@ -123,6 +148,13 @@ class TestPluginStructure(unittest.TestCase):
         self.assertEqual(
             agy_manifest.get("$schema"),
             "https://antigravity.google/schemas/v1/plugin.json",
+        )
+        unexpected_agy_keys = set(agy_manifest.keys()) - ANTIGRAVITY_V1_ALLOWED_KEYS
+        self.assertEqual(
+            unexpected_agy_keys,
+            set(),
+            "Unexpected top-level keys in .antigravity-plugin/plugin.json: %r"
+            % (sorted(unexpected_agy_keys),),
         )
         self.assertNotIn("logo", agy_manifest)
 
@@ -215,6 +247,7 @@ class TestPluginStructure(unittest.TestCase):
         # Defensive Zulu JDK check
         self.assertIn("/usr/lib/jvm/zulu", text)
         self.assertIn("/usr/lib/jvm/zulu<VERSION>/bin/java", text)
+        self.assertIn("/usr/lib/jvm/zulu<VERSION>/release", text)
         self.assertIn("unlisted shell commands", text)
         self.assertIn("java -version", text)
         self.assertIn("JAVA_HOME", text)
