@@ -238,8 +238,10 @@ settings (the background-build polling protocol relies on Claude Code ≥ 2.1.21
 - **Defensive Zulu JDK lookup:** `build-runner` prefers `/usr/lib/jvm/zulu17|zulu21|zulu25`
   (Ubuntu + Azul Zulu layout), checking by reading `/usr/lib/jvm/zulu<VERSION>/release`
   (which follows symlinks) instead of relying on a file search before exporting
-  `JAVA_HOME`. If the Zulu path is absent, it checks `java -version` (or an existing
-  `JAVA_HOME`) and runs without overriding `JAVA_HOME` when the major version matches;
+  `JAVA_HOME`. If the Zulu path is absent, it checks the `java` on `PATH`
+  (`java -XshowSettings:properties -version`) and, when its major version matches,
+  exports that JDK's `java.home` as `JAVA_HOME` so Gradle and Maven run on the JDK
+  it checked;
   otherwise it reports `BUILD FAILED` naming the required JDK version (never installs a JDK).
   On another multi-JDK layout, create symlinks (e.g. `/usr/lib/jvm/zulu17 -> /path/to/your/jdk17`)
   or adjust `skills/build/references/build-runner.md` and `claude-agents/build-runner.md` in a fork.

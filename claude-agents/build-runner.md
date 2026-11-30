@@ -184,7 +184,7 @@ Preferred Zulu JDK locations by major version:
 Resolve `JAVA_HOME` defensively before running build commands:
 1. Read the plain-text `/usr/lib/jvm/zulu<VERSION>/release` file with a file-read tool as the primary check — a read follows symlinks (`/usr/lib/jvm/zulu<VERSION>` is often a symlink, such as `zulu21 -> zulu21-ca-amd64`). A file-search hit (e.g., `Glob`) on `/usr/lib/jvm/zulu<VERSION>/bin/java` is only a secondary hint, and an empty file-search result is never proof of absence — treat the Zulu JDK as missing only when reading `/usr/lib/jvm/zulu<VERSION>/release` fails. Never attempt to text-read the `bin/java` binary itself and never run unlisted shell commands like `ls` or `test` (so restricted allowlists such as Claude Code's remain respected).
 2. If the Zulu JDK exists at `/usr/lib/jvm/zulu<VERSION>`: export `JAVA_HOME=/usr/lib/jvm/zulu<VERSION>` in all Gradle and Maven commands below.
-3. If `/usr/lib/jvm/zulu<VERSION>` does NOT exist: check `java -version` (or an already-configured `JAVA_HOME`). If its major version matches the required major version, run the build command without overriding `JAVA_HOME`. Otherwise, report `BUILD FAILED` naming the required JDK major version and noting that `/usr/lib/jvm/zulu<VERSION>` was not found (never install a JDK).
+3. If `/usr/lib/jvm/zulu<VERSION>` does NOT exist: run `java -XshowSettings:properties -version` — it prints the same version banner as `java -version` plus the `java.home` property of the `java` on `PATH`. If that major version matches the required major version, export `JAVA_HOME=<that java.home>` in all Gradle and Maven commands below (for Java 8, where `java.home` ends in `/jre`, use its parent directory): Gradle and Maven use `JAVA_HOME` whenever it is set, so exporting it guarantees the build runs on the JDK you checked, whatever `JAVA_HOME` the environment already had. Otherwise, report `BUILD FAILED` naming the required JDK major version and noting that `/usr/lib/jvm/zulu<VERSION>` was not found (never install a JDK).
 
 ---
 
@@ -192,7 +192,7 @@ Resolve `JAVA_HOME` defensively before running build commands:
 
 ### Build Commands
 
-Append `--console=plain` to every Gradle invocation — stable non-interactive output for log parsing. (Omit the `export JAVA_HOME=... &&` prefix when using a matching system default or existing `JAVA_HOME` per Step 2.)
+Append `--console=plain` to every Gradle invocation — stable non-interactive output for log parsing. (Put the `JAVA_HOME` resolved in Step 2 — the Zulu path or the checked `java.home` — into the `export JAVA_HOME=... &&` prefix.)
 
 Standard build:
 ```bash
@@ -262,7 +262,7 @@ Never add `--no-daemon`: it does not prevent lock contention and contradicts cur
 
 ### Build Commands
 
-Append `-B` (batch mode) to every Maven invocation — stable non-interactive output for log parsing. (Omit the `export JAVA_HOME=... &&` prefix when using a matching system default or existing `JAVA_HOME` per Step 2.)
+Append `-B` (batch mode) to every Maven invocation — stable non-interactive output for log parsing. (Put the `JAVA_HOME` resolved in Step 2 — the Zulu path or the checked `java.home` — into the `export JAVA_HOME=... &&` prefix.)
 
 Standard build with tests:
 ```bash

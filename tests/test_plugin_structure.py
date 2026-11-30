@@ -268,6 +268,7 @@ class TestPluginStructure(unittest.TestCase):
         self.assertIn("/usr/lib/jvm/zulu<VERSION>/release", text)
         self.assertIn("unlisted shell commands", text)
         self.assertIn("java -version", text)
+        self.assertIn("-XshowSettings:properties", text)
         self.assertIn("JAVA_HOME", text)
 
         # Non-destructive contract
