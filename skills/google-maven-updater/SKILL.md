@@ -28,8 +28,9 @@ Base URL: `https://dl.google.com/dl/android/maven2`
 
 - **Resolving `${CLAUDE_SKILL_DIR}`:** The command examples below use `${CLAUDE_SKILL_DIR}`, which Claude Code expands automatically. If `${CLAUDE_SKILL_DIR}` was not pre-expanded by your harness, resolve this skill's directory from the path of this skill's `SKILL.md` file (for example, the path listed in `<skills>`) and substitute the literal absolute path (`<skill-dir>/scripts/google_maven_helper.py`) before invoking `python3`.
 - **Terminal sandbox & network retries:** The script fetches XML indexes over HTTPS from `dl.google.com` and exits with code `1` on errors (still printing JSON to stdout). Try running it sandboxed first. If it fails with `"error_type": "network"` (or a `URLError` / timeout):
-  - **Antigravity (`agy` CLI & App):** Retry the exact same command with `BypassSandbox: true` (keeping `toolSummary` identical) via the normal approval prompt.
+  - **Antigravity (`agy` CLI & App):** When terminal sandboxing is active (`BypassSandbox` is exposed), retry the exact same command with `BypassSandbox: true` (keeping `toolSummary` identical) via the normal approval prompt.
   - **Other sandboxed hosts (e.g., Codex):** Request network escalation through your host's normal flow; if escalation is unavailable or denied, report the network block clearly instead of treating the group or artifact as missing.
+  - **Script blocked by sandbox:** If `python3` cannot open the helper script itself (for example `can't open file …: [Errno 1] Operation not permitted` or `[Errno 13] Permission denied` because the installed skill directory lies outside the sandboxed workspace), treat it as a sandbox block — not as a path typo (`[Errno 2] No such file or directory`) and not as a network error: in Antigravity, when terminal sandboxing is active (`BypassSandbox` is exposed), retry the same command with `BypassSandbox: true` (identical `toolSummary`); on other sandboxed hosts request escalation through the host's normal flow; if that is denied, report that the sandbox blocks the installed helper script.
 
 ## Commands
 
@@ -113,4 +114,5 @@ Returns both stable and pre-release versions, sorted by version number.
 The script prints JSON with `"success": false` and `"error_type"` and exits with status code `1`:
 - **Not found (`"error_type": "not_found"`):** Group or artifact not found — check spelling, use `search` to find the correct group name, or use `artifacts <group>` to list available artifacts.
 - **Network errors (`"error_type": "network"` / `URLError`):** In sandboxed terminals (such as Antigravity), retry with `BypassSandbox: true` (keeping `toolSummary` identical) or request network escalation; otherwise check internet connectivity. Never treat a network error as "group not found".
-- **HTTP or XML parse errors (`"error_type": "http"` or `"parse"`):** Inspect the `error` field and verify `https://dl.google.com/dl/android/maven2` availability.
+- **HTTP, XML parse, or unexpected errors (`"error_type": "http"`, `"parse"` or `"unexpected"`):** Inspect the `error` field and verify `https://dl.google.com/dl/android/maven2` availability.
+- **Usage errors (`"error_type": "usage"`):** Missing arguments or an unknown command — fix the command line.

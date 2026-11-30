@@ -23,6 +23,7 @@ import json
 import re
 import urllib.request
 import urllib.error
+import urllib.parse
 import xml.etree.ElementTree as ET
 
 BASE_URL = "https://dl.google.com/dl/android/maven2"
@@ -40,11 +41,11 @@ class MavenFetchError(Exception):
         self.error_type = error_type
 
 
-def fetch_xml(url: str) -> ET.Element:
+def fetch_xml(url: str, expected_root: str) -> ET.Element:
     """Fetch and parse XML from URL."""
     try:
         with urllib.request.urlopen(url, timeout=10) as response:
-            return ET.fromstring(response.read())
+            root = ET.fromstring(response.read())
     except urllib.error.HTTPError as e:
         try:
             code = e.code
@@ -54,16 +55,29 @@ def fetch_xml(url: str) -> ET.Element:
         if code == 404:
             raise MavenNotFoundError(f"Resource not found (HTTP 404): {url}") from e
         raise MavenFetchError(f"HTTP error {code}: {reason}", "http") from e
-    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as e:
-        raise MavenFetchError(f"Network error: {getattr(e, 'reason', e)}", "network") from e
-    except ET.ParseError as e:
+    except urllib.error.URLError as e:
+        raise MavenFetchError(f"Network error: {e.reason}", "network") from e
+    except http.client.InvalidURL as e:
+        raise MavenFetchError(f"Invalid URL: {e}", "unexpected") from e
+    except (TimeoutError, OSError, http.client.HTTPException) as e:
+        raise MavenFetchError(f"Network error: {e}", "network") from e
+    except (ET.ParseError, LookupError) as e:
         raise MavenFetchError(f"XML parse error: {e}", "parse") from e
+    except Exception as e:
+        raise MavenFetchError(f"Unexpected error: {e}", "unexpected") from e
+
+    if root.tag != expected_root:
+        raise MavenFetchError(
+            f"Unexpected XML root <{root.tag}> from {url} (expected <{expected_root}>)",
+            "parse",
+        )
+    return root
 
 
 def get_all_groups() -> dict:
     """Get all available groups from master-index.xml."""
     try:
-        root = fetch_xml(f"{BASE_URL}/master-index.xml")
+        root = fetch_xml(f"{BASE_URL}/master-index.xml", "metadata")
     except MavenNotFoundError as e:
         return {
             "success": False,
@@ -111,11 +125,11 @@ def search_groups(term: str) -> dict:
 def get_group_artifacts(group: str) -> dict:
     """Get all artifacts and their versions in a group."""
     # Convert group to path: androidx.core -> androidx/core
-    group_path = group.replace(".", "/")
+    group_path = urllib.parse.quote(group.replace(".", "/"), safe="/")
     url = f"{BASE_URL}/{group_path}/group-index.xml"
 
     try:
-        root = fetch_xml(url)
+        root = fetch_xml(url, group)
     except MavenNotFoundError:
         return {
             "success": False,
@@ -259,6 +273,7 @@ def main():
     if len(sys.argv) < 2:
         print(json.dumps({
             "success": False,
+            "error_type": "usage",
             "error": "No command provided",
             "usage": {
                 "groups": "List all available groups",
@@ -277,21 +292,21 @@ def main():
 
     elif command == "search":
         if len(sys.argv) < 3:
-            print(json.dumps({"success": False, "error": "Search term required"}))
+            print(json.dumps({"success": False, "error_type": "usage", "error": "Search term required"}, indent=2))
             sys.exit(1)
         term = sys.argv[2]
         result = search_groups(term)
 
     elif command == "artifacts":
         if len(sys.argv) < 3:
-            print(json.dumps({"success": False, "error": "Group name required"}))
+            print(json.dumps({"success": False, "error_type": "usage", "error": "Group name required"}, indent=2))
             sys.exit(1)
         group = sys.argv[2]
         result = get_group_artifacts(group)
 
     elif command == "versions":
         if len(sys.argv) < 4:
-            print(json.dumps({"success": False, "error": "Group and artifact required"}))
+            print(json.dumps({"success": False, "error_type": "usage", "error": "Group and artifact required"}, indent=2))
             sys.exit(1)
         group = sys.argv[2]
         artifact = sys.argv[3]
@@ -299,7 +314,7 @@ def main():
 
     elif command == "latest":
         if len(sys.argv) < 4:
-            print(json.dumps({"success": False, "error": "Group and artifact required"}))
+            print(json.dumps({"success": False, "error_type": "usage", "error": "Group and artifact required"}, indent=2))
             sys.exit(1)
         group = sys.argv[2]
         artifact = sys.argv[3]
@@ -310,8 +325,9 @@ def main():
     else:
         print(json.dumps({
             "success": False,
+            "error_type": "usage",
             "error": f"Unknown command: {command}"
-        }))
+        }, indent=2))
         sys.exit(1)
 
     print(json.dumps(result, indent=2))

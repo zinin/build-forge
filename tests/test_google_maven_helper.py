@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import pathlib
+import ssl
 import sys
 import unittest
 import urllib.error
@@ -241,6 +242,114 @@ class TestGoogleMavenHelper(unittest.TestCase):
         self.assertEqual(result["error_type"], "not_found")
         self.assertIn("No versions found", result["error"])
 
+    def test_html_proxy_response_returns_parse_error(self):
+        html_body = b"<html><head></head><body><p>Proxy unavailable</p></body></html>"
+        cases = (
+            ("get_all_groups", lambda: self.helper.get_all_groups()),
+            ("search_groups", lambda: self.helper.search_groups("compose")),
+            ("get_group_artifacts", lambda: self.helper.get_group_artifacts("androidx.core")),
+            (
+                "get_latest_version",
+                lambda: self.helper.get_latest_version("androidx.core", "core-ktx"),
+            ),
+        )
+        for label, call_fn in cases:
+            with self.subTest(call=label):
+                with patch.object(
+                    self.helper.urllib.request,
+                    "urlopen",
+                    return_value=make_urlopen_response(html_body),
+                ):
+                    result = call_fn()
+
+                self.assertIs(result["success"], False)
+                self.assertEqual(result["error_type"], "parse")
+
+    def test_group_url_quoting_and_error_classification(self):
+        with self.subTest("group with space is percent-encoded"):
+            err_404 = urllib.error.HTTPError(
+                "https://dl.google.com/dl/android/maven2/androidx%20core/group-index.xml",
+                404,
+                "Not Found",
+                {},
+                io.BytesIO(b""),
+            )
+            with patch.object(
+                self.helper.urllib.request, "urlopen", side_effect=err_404
+            ) as mock_urlopen:
+                self.helper.get_group_artifacts("androidx core")
+
+            mock_urlopen.assert_called_once()
+            requested_url = mock_urlopen.call_args[0][0]
+            self.assertIn("androidx%20core", requested_url)
+            self.assertTrue(err_404.fp.closed)
+
+        with self.subTest("group with non-ASCII character is percent-encoded"):
+            err_404 = urllib.error.HTTPError(
+                "https://dl.google.com/dl/android/maven2/androidx/c%D0%BEre/group-index.xml",
+                404,
+                "Not Found",
+                {},
+                io.BytesIO(b""),
+            )
+            with patch.object(
+                self.helper.urllib.request, "urlopen", side_effect=err_404
+            ) as mock_urlopen:
+                self.helper.get_group_artifacts("androidx.c\u043ere")
+
+            mock_urlopen.assert_called_once()
+            requested_url = mock_urlopen.call_args[0][0]
+            self.assertTrue(requested_url.isascii())
+            self.assertIn("androidx/c%D0%BEre", requested_url)
+            self.assertTrue(err_404.fp.closed)
+
+        with self.subTest("InvalidURL classified as unexpected"):
+            with patch.object(
+                self.helper.urllib.request,
+                "urlopen",
+                side_effect=http.client.InvalidURL("bad"),
+            ):
+                result = self.helper.get_all_groups()
+
+            self.assertIs(result["success"], False)
+            self.assertEqual(result["error_type"], "unexpected")
+
+        with self.subTest("ValueError classified as unexpected"):
+            with patch.object(
+                self.helper.urllib.request,
+                "urlopen",
+                side_effect=ValueError("boom"),
+            ):
+                result = self.helper.get_all_groups()
+
+            self.assertIs(result["success"], False)
+            self.assertEqual(result["error_type"], "unexpected")
+
+        with self.subTest("unknown XML encoding classified as parse"):
+            xml_body = b'<?xml version="1.0" encoding="bogus-enc"?><metadata/>'
+            with patch.object(
+                self.helper.urllib.request,
+                "urlopen",
+                return_value=make_urlopen_response(xml_body),
+            ):
+                result = self.helper.get_all_groups()
+
+            self.assertIs(result["success"], False)
+            self.assertEqual(result["error_type"], "parse")
+
+        with self.subTest("SSLError preserves message without None"):
+            with patch.object(
+                self.helper.urllib.request,
+                "urlopen",
+                side_effect=ssl.SSLError("record layer failure"),
+            ):
+                result = self.helper.get_all_groups()
+
+            self.assertIs(result["success"], False)
+            self.assertEqual(result["error_type"], "network")
+            self.assertIn("record layer failure", result["error"])
+            self.assertNotIn("None", result["error"])
+
     def test_cli_exits_nonzero_on_failure_and_zero_on_success(self):
         with self.subTest("latest network failure"):
             stdout = io.StringIO()
@@ -371,6 +480,7 @@ class TestGoogleMavenHelper(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, 1)
                 payload = json.loads(stdout.getvalue())
                 self.assertIs(payload["success"], False)
+                self.assertEqual(payload["error_type"], "usage")
                 self.assertEqual(payload["error"], expected_error)
                 if label == "no command":
                     self.assertIn("usage", payload)

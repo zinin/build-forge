@@ -71,11 +71,12 @@ Skills are invoked as `$build-forge:build`, `$build-forge:deps-update`,
 passed the smoke (`codex exec` 0.157) in a trusted folder or with `-s workspace-write`
 (an untrusted folder gets a read-only sandbox) and with network on
 (`-c sandbox_workspace_write.network_access=true`). `/build-forge:build` /
-`$build-forge:build` now works via graceful fallback: it reads
-`skills/build/references/build-runner.md` and dispatches a general-purpose subagent
-(or executes directly if no subagent tool is available) under the same non-destructive
-contract, so `deps-update` runs its post-update build check on Codex too. For
-`sonatype-mcp` checks, declare `[mcp_servers.sonatype-mcp]` in `~/.codex/config.toml`.
+`$build-forge:build` is designed to work via graceful fallback (not yet smoke-tested
+on Codex): it reads `skills/build/references/build-runner.md` and dispatches a
+general-purpose subagent (or executes directly if no subagent tool is available)
+under the same non-destructive contract, so `deps-update` can run its post-update
+build check on Codex too. For `sonatype-mcp` checks, declare
+`[mcp_servers.sonatype-mcp]` in `~/.codex/config.toml`.
 
 ### OpenCode & other Agent Skills hosts
 
@@ -226,8 +227,8 @@ settings (the background-build polling protocol relies on Claude Code ≥ 2.1.21
     subagent (or direct execution when no subagent tool exists) under the same
     non-destructive behavioral contract.
 - **Defensive Zulu JDK lookup:** `build-runner` prefers `/usr/lib/jvm/zulu17|zulu21|zulu25`
-  (Ubuntu + Azul Zulu layout), checking whether `/usr/lib/jvm/zulu<VERSION>/bin/java` or
-  `/usr/lib/jvm/zulu<VERSION>/release` exists via file-search/read tools before exporting
+  (Ubuntu + Azul Zulu layout), checking by reading `/usr/lib/jvm/zulu<VERSION>/release`
+  (which follows symlinks) instead of relying on a file search before exporting
   `JAVA_HOME`. If the Zulu path is absent, it checks `java -version` (or an existing
   `JAVA_HOME`) and runs without overriding `JAVA_HOME` when the major version matches;
   otherwise it reports `BUILD FAILED` naming the required JDK version (never installs a JDK).

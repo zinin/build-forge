@@ -79,6 +79,18 @@ class TestGradlePluginHelper(unittest.TestCase):
         self.assertEqual(result["latest_version"], "3.0.2")
         self.assertEqual(result["versions"][:2], ["3.0.2", "3.0.1"])
 
+    def test_get_plugin_versions_quotes_plugin_id(self):
+        with patch.object(
+            self.helper, "urlopen", return_value=make_urlopen_response("<html></html>")
+        ) as mock_urlopen:
+            result = self.helper.get_plugin_versions("bad id")
+
+        self.assertIs(result["success"], True)
+        self.assertEqual(result["plugin_id"], "bad id")
+        mock_urlopen.assert_called_once()
+        req = mock_urlopen.call_args[0][0]
+        self.assertEqual(req.full_url, "https://plugins.gradle.org/plugin/bad%20id")
+
     def _assert_error_cases(self, url, call_fn):
         cases = [
             (
@@ -102,6 +114,12 @@ class TestGradlePluginHelper(unittest.TestCase):
                 OSError("connection reset"),
                 "network",
                 "Network error:",
+            ),
+            (
+                "invalid_url",
+                http.client.InvalidURL("bad"),
+                "unexpected",
+                "Invalid URL:",
             ),
             (
                 "incomplete_read",
@@ -183,6 +201,36 @@ class TestGradlePluginHelper(unittest.TestCase):
             self.assertIs(payload["success"], False)
             self.assertEqual(payload.get("error_type"), "network")
 
+        with self.subTest("no command"):
+            stdout = io.StringIO()
+            with ExitStack() as stack:
+                stack.enter_context(
+                    patch.object(sys, "argv", ["gradle_plugin_helper.py"])
+                )
+                stack.enter_context(redirect_stdout(stdout))
+                with self.assertRaises(SystemExit) as ctx:
+                    self.helper.main()
+
+            self.assertEqual(ctx.exception.code, 1)
+            payload = json.loads(stdout.getvalue())
+            self.assertIs(payload["success"], False)
+            self.assertEqual(payload["error_type"], "usage")
+
+        with self.subTest("search missing term"):
+            stdout = io.StringIO()
+            with ExitStack() as stack:
+                stack.enter_context(
+                    patch.object(sys, "argv", ["gradle_plugin_helper.py", "search"])
+                )
+                stack.enter_context(redirect_stdout(stdout))
+                with self.assertRaises(SystemExit) as ctx:
+                    self.helper.main()
+
+            self.assertEqual(ctx.exception.code, 1)
+            payload = json.loads(stdout.getvalue())
+            self.assertIs(payload["success"], False)
+            self.assertEqual(payload["error_type"], "usage")
+
         with self.subTest("missing argument"):
             stdout = io.StringIO()
             with ExitStack() as stack:
@@ -196,6 +244,7 @@ class TestGradlePluginHelper(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 1)
             payload = json.loads(stdout.getvalue())
             self.assertIs(payload["success"], False)
+            self.assertEqual(payload["error_type"], "usage")
 
         with self.subTest("unknown command"):
             stdout = io.StringIO()
@@ -210,6 +259,7 @@ class TestGradlePluginHelper(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 1)
             payload = json.loads(stdout.getvalue())
             self.assertIs(payload["success"], False)
+            self.assertEqual(payload["error_type"], "usage")
 
         with self.subTest("find-files success"):
             with tempfile.TemporaryDirectory() as tmpdir:

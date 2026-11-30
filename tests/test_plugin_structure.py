@@ -239,8 +239,9 @@ class TestPluginStructure(unittest.TestCase):
         self.assertIn("NotificationTimeoutSeconds: 600", text)
         self.assertIn("manage_task", text)
         self.assertIn("BypassSandbox: true", text)
-        self.assertIn("schedule", text)
+        self.assertIn("`schedule`", text)
         self.assertIn("TimerCondition", text)
+        self.assertIn('Prompt: "', text)
         self.assertNotIn("only if another status check is needed", text)
         self.assertNotIn("BypassSandbox: false", text)
         self.assertIn("omit `BypassSandbox`", text)
@@ -279,7 +280,7 @@ class TestPluginStructure(unittest.TestCase):
         self.assertIn("safe to retry", text)
         self.assertIn("run daemon recovery procedure first", text)
         self.assertIn("--console=plain", text)
-        self.assertIn("-B", text)
+        self.assertIn("`-B`", text)
 
         # Preserved stack sections and report formats
         for marker in (
@@ -330,9 +331,10 @@ class TestPluginStructure(unittest.TestCase):
         self.assertIn(
             "terminal sandboxing is active (`BypassSandbox` is exposed)", text
         )
-        self.assertIn("schedule", text)
+        self.assertIn("`schedule`", text)
         self.assertIn("DurationSeconds: 15", text)
         self.assertIn("DurationSeconds: 20", text)
+        self.assertIn('Prompt: "', text)
         self.assertIn("600000", text)
 
         # Harness-agnostic limitation wording
@@ -520,7 +522,7 @@ class TestPluginStructure(unittest.TestCase):
         for marker in (
             "agy plugin install",
             "model: haiku",
-            "flash",
+            'Model: "flash"',
             "python3 -m unittest discover -s tests",
             "call_mcp_tool",
             "~/.agents/skills/",
@@ -584,6 +586,24 @@ class TestPluginStructure(unittest.TestCase):
             result.returncode,
             0,
             "agy plugin validate --strict failed (rc=%d):\nSTDOUT:\n%s\nSTDERR:\n%s"
+            % (result.returncode, result.stdout, result.stderr),
+        )
+
+    def test_claude_plugin_validate(self):
+        if shutil.which("claude") is None:
+            self.skipTest("claude not on PATH")
+
+        result = subprocess.run(
+            ["claude", "plugin", "validate", str(REPO_ROOT)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            "claude plugin validate failed (rc=%d):\nSTDOUT:\n%s\nSTDERR:\n%s"
             % (result.returncode, result.stdout, result.stderr),
         )
 

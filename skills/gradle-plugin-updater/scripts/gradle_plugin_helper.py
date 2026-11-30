@@ -102,6 +102,13 @@ def _run_plugin_request(context_fields, fn):
             'error': f'URL error: {e.reason}',
             **context_fields,
         }
+    except http.client.InvalidURL as e:
+        return {
+            'success': False,
+            'error_type': 'unexpected',
+            'error': f'Invalid URL: {e}',
+            **context_fields,
+        }
     except (TimeoutError, OSError, http.client.HTTPException) as e:
         return {
             'success': False,
@@ -126,7 +133,7 @@ def search_plugins(search_term):
         search_term: Plugin name or ID to search for
 
     Returns:
-        List of matching plugins with their IDs and URLs
+        Dictionary with `success`, `search_term`, `search_url` and `plugins` (a list of `{'id', 'url'}` entries), or an error result with `error_type`
     """
     def _run():
         encoded_term = quote(search_term)
@@ -157,7 +164,7 @@ def get_plugin_versions(plugin_id):
         Dictionary with version information
     """
     def _run():
-        url = f'https://plugins.gradle.org/plugin/{plugin_id}'
+        url = f'https://plugins.gradle.org/plugin/{quote(plugin_id, safe="")}'
         html = _fetch_html(url)
 
         parser = PluginVersionParser(plugin_id)
@@ -216,6 +223,7 @@ def main():
     if len(sys.argv) < 2:
         print(json.dumps({
             'success': False,
+            'error_type': 'usage',
             'error': 'Usage: gradle_plugin_helper.py <command> [args]',
             'commands': {
                 'search': 'Search for plugins - usage: search <term>',
@@ -229,14 +237,14 @@ def main():
 
     if command == 'search':
         if len(sys.argv) < 3:
-            result = {'success': False, 'error': 'Search term required'}
+            result = {'success': False, 'error_type': 'usage', 'error': 'Search term required'}
         else:
             search_term = ' '.join(sys.argv[2:])
             result = search_plugins(search_term)
 
     elif command == 'versions':
         if len(sys.argv) < 3:
-            result = {'success': False, 'error': 'Plugin ID required'}
+            result = {'success': False, 'error_type': 'usage', 'error': 'Plugin ID required'}
         else:
             plugin_id = sys.argv[2]
             result = get_plugin_versions(plugin_id)
@@ -253,6 +261,7 @@ def main():
     else:
         result = {
             'success': False,
+            'error_type': 'usage',
             'error': f'Unknown command: {command}',
             'available_commands': ['search', 'versions', 'find-files']
         }

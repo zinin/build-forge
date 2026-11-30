@@ -74,8 +74,9 @@ Use only official sources:
 
 - **Resolving `${CLAUDE_SKILL_DIR}`:** The examples below use `${CLAUDE_SKILL_DIR}` for both `scripts/gradle_plugin_helper.py` and `references/gradle_plugin_portal.md`, which Claude Code expands automatically. If `${CLAUDE_SKILL_DIR}` was not pre-expanded by your harness, resolve this skill's directory from the path of this skill's `SKILL.md` file (for example, the path listed in `<skills>`) and substitute the literal absolute path (`<skill-dir>/scripts/gradle_plugin_helper.py` or `<skill-dir>/references/gradle_plugin_portal.md`) before invoking `python3` or reading `references/`.
 - **Terminal sandbox & network retries:** `search` and `versions` fetch HTML over HTTPS from `plugins.gradle.org` and exit with code `1` on errors (still printing JSON to stdout); `find-files` is local-only. Try running the script sandboxed first. If it fails with `"error_type": "network"` (or a `URLError` / timeout):
-  - **Antigravity (`agy` CLI & App):** Retry the exact same command with `BypassSandbox: true` (keeping `toolSummary` identical) via the normal approval prompt.
+  - **Antigravity (`agy` CLI & App):** When terminal sandboxing is active (`BypassSandbox` is exposed), retry the exact same command with `BypassSandbox: true` (keeping `toolSummary` identical) via the normal approval prompt.
   - **Other sandboxed hosts (e.g., Codex):** Request network escalation through your host's normal flow; if escalation is unavailable or denied, report the network block clearly.
+  - **Script blocked by sandbox:** If `python3` cannot open the helper script itself (for example `can't open file …: [Errno 1] Operation not permitted` or `[Errno 13] Permission denied` because the installed skill directory lies outside the sandboxed workspace), treat it as a sandbox block — not as a path typo (`[Errno 2] No such file or directory`) and not as a network error: in Antigravity, when terminal sandboxing is active (`BypassSandbox` is exposed), retry the same command with `BypassSandbox: true` (identical `toolSummary`); on other sandboxed hosts request escalation through the host's normal flow; if that is denied, report that the sandbox blocks the installed helper script.
 
 ## Core Workflow
 
@@ -233,5 +234,6 @@ If the script fails, it prints JSON with `"success": false` and `"error_type"` a
 - **Network errors (`"error_type": "network"` / `URLError`):** In sandboxed terminals (such as Antigravity), retry with `BypassSandbox: true` (keeping `toolSummary` identical) or request network escalation; otherwise check internet connectivity.
 - **Plugin not found (`"error_type": "not_found"`):** Verify the plugin ID spelling or use `search`.
 - **HTTP or unexpected errors (`"error_type": "http"` or `"unexpected"`):** Inspect the `error` field; if the portal HTML structure changed, manual verification is needed.
+- **Usage errors (`"error_type": "usage"`):** Missing arguments or an unknown command — fix the command line.
 
 For detailed reference information, see `${CLAUDE_SKILL_DIR}/references/gradle_plugin_portal.md` (or `<skill-dir>/references/gradle_plugin_portal.md` when `${CLAUDE_SKILL_DIR}` is unexpanded).
