@@ -1,5 +1,6 @@
 import json
 import pathlib
+import re
 import shutil
 import subprocess
 import unittest
@@ -338,6 +339,122 @@ class TestPluginStructure(unittest.TestCase):
                 metadata.get("description", "").strip(),
                 "Empty description in %s" % skill_file,
             )
+
+    def test_claude_skill_dir_has_fallback_guidance(self):
+        skills_dir = REPO_ROOT / "skills"
+        checked = []
+        for skill_file in sorted(skills_dir.glob("*/SKILL.md")):
+            text = skill_file.read_text(encoding="utf-8")
+            if "${CLAUDE_SKILL_DIR}" not in text:
+                continue
+            checked.append(skill_file.parent.name)
+            self.assertIn(
+                "SKILL.md",
+                text,
+                "%s uses ${CLAUDE_SKILL_DIR} without SKILL.md fallback resolution" % skill_file,
+            )
+            self.assertIn(
+                "<skills>",
+                text,
+                "%s uses ${CLAUDE_SKILL_DIR} without <skills> fallback resolution" % skill_file,
+            )
+            lowered = text.lower()
+            self.assertTrue(
+                "not pre-expanded" in lowered or "unexpanded" in lowered,
+                "%s uses ${CLAUDE_SKILL_DIR} without explaining unexpanded fallback" % skill_file,
+            )
+
+        for expected_skill in ("build", "google-maven-updater", "gradle-plugin-updater"):
+            self.assertIn(expected_skill, checked)
+
+    def test_updater_skills_sandbox_and_build_guidance(self):
+        updater_skills = (
+            REPO_ROOT / "skills" / "google-maven-updater" / "SKILL.md",
+            REPO_ROOT / "skills" / "gradle-plugin-updater" / "SKILL.md",
+        )
+        for skill_file in updater_skills:
+            self.assertTrue(skill_file.is_file(), "Missing %s" % skill_file)
+            text = skill_file.read_text(encoding="utf-8")
+            lowered = text.lower()
+            self.assertIn("BypassSandbox: true", text, "Missing BypassSandbox retry in %s" % skill_file)
+            self.assertIn("toolSummary", text, "Missing toolSummary guidance in %s" % skill_file)
+            self.assertIn("error_type", text, "Missing error_type guidance in %s" % skill_file)
+            self.assertIn("URLError", text, "Missing URLError mention in %s" % skill_file)
+            self.assertIn("network", lowered, "Missing network error retry in %s" % skill_file)
+            self.assertIn("build-forge:build", text, "Missing build-forge:build verification in %s" % skill_file)
+            self.assertNotIn(
+                "./gradlew build",
+                text,
+                "Stale direct ./gradlew build recommendation in %s" % skill_file,
+            )
+
+    def test_sonatype_mcp_multi_harness_and_graceful_skip(self):
+        mcp_skills = (
+            REPO_ROOT / "skills" / "gradle-plugin-updater" / "SKILL.md",
+            REPO_ROOT / "skills" / "deps-update" / "SKILL.md",
+        )
+        for skill_file in mcp_skills:
+            self.assertTrue(skill_file.is_file(), "Missing %s" % skill_file)
+            text = skill_file.read_text(encoding="utf-8")
+            lowered = text.lower()
+            for marker in (
+                "mcp__sonatype-mcp__",
+                "call_mcp_tool",
+                "# sonatype-mcp",
+                "<appDataDir>/mcp/sonatype-mcp/",
+                "mcp__sonatype_mcp__",
+                "use_tool",
+                "search_tool",
+                "getLatestComponentVersion",
+                "getRecommendedComponentVersions",
+            ):
+                self.assertIn(marker, text, "Missing %r in %s" % (marker, skill_file))
+            self.assertIsNotNone(
+                re.search(r"(?<!mcp__)sonatype-mcp__", text),
+                "Missing Grok sonatype-mcp__ convention in %s" % skill_file,
+            )
+            self.assertLess(
+                text.index("getLatestComponentVersion"),
+                text.index("getRecommendedComponentVersions"),
+                "getLatestComponentVersion must be primary (before getRecommendedComponentVersions) in %s"
+                % skill_file,
+            )
+            self.assertIn("skip", lowered, "Missing graceful skip guidance in %s" % skill_file)
+            self.assertTrue(
+                "unavailable" in lowered or "not connected" in lowered,
+                "Missing unavailable/not connected handling in %s" % skill_file,
+            )
+
+    def test_gradle_plugin_updater_no_legacy_tool_names(self):
+        skill_file = REPO_ROOT / "skills" / "gradle-plugin-updater" / "SKILL.md"
+        self.assertTrue(skill_file.is_file(), "Missing %s" % skill_file)
+        text = skill_file.read_text(encoding="utf-8")
+        self.assertNotIn("str_replace", text)
+        self.assertNotIn("`view`", text)
+
+    def test_deps_update_cross_agent_discovery(self):
+        skill_file = REPO_ROOT / "skills" / "deps-update" / "SKILL.md"
+        self.assertTrue(skill_file.is_file(), "Missing %s" % skill_file)
+        text = skill_file.read_text(encoding="utf-8")
+        for marker in (
+            "AGENTS.md",
+            "GEMINI.md",
+            "CLAUDE.md",
+            "build-forge:gradle-plugin-updater",
+            "build-forge:google-maven-updater",
+            "/build-forge:build",
+            "$build-forge:build",
+            "sonatype-mcp not connected",
+        ):
+            self.assertIn(marker, text, "Missing %r in %s" % (marker, skill_file))
+        self.assertIsNotNone(
+            re.search(r"(?<!build-forge:)gradle-plugin-updater", text),
+            "Missing bare gradle-plugin-updater reference in %s" % skill_file,
+        )
+        self.assertIsNotNone(
+            re.search(r"(?<!build-forge:)google-maven-updater", text),
+            "Missing bare google-maven-updater reference in %s" % skill_file,
+        )
 
     def test_agy_plugin_validate_strict(self):
         if shutil.which("agy") is None:

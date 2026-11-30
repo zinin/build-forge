@@ -14,7 +14,7 @@ Fetches artifact versions from Google's Maven Repository (maven.google.com) usin
 - Checking Firebase, Play Services, Material Design versions
 - Any dependency from maven.google.com
 
-**For non-Google libraries:** Use MCP `sonatype-mcp` instead.
+**For non-Google libraries:** Use the `sonatype-mcp` MCP server via your harness's MCP tool convention (for example, `mcp__sonatype-mcp__*` in Claude Code, `call_mcp_tool` on `sonatype-mcp` in Antigravity, `mcp__sonatype_mcp__*` in Codex, or `sonatype-mcp__*` in Grok).
 
 ## API Structure
 
@@ -23,6 +23,13 @@ Google Maven uses XML index files:
 - `{group-path}/group-index.xml` — artifacts and versions in a group
 
 Base URL: `https://dl.google.com/dl/android/maven2`
+
+## Running the Helper Script
+
+- **Resolving `${CLAUDE_SKILL_DIR}`:** The command examples below use `${CLAUDE_SKILL_DIR}`, which Claude Code expands automatically. If `${CLAUDE_SKILL_DIR}` was not pre-expanded by your harness, resolve this skill's directory from the path of this skill's `SKILL.md` file (for example, the path listed in `<skills>`) and substitute the literal absolute path (`<skill-dir>/scripts/google_maven_helper.py`) before invoking `python3`.
+- **Terminal sandbox & network retries:** The script fetches XML indexes over HTTPS from `dl.google.com` and exits with code `1` on errors (still printing JSON to stdout). Try running it sandboxed first. If it fails with `"error_type": "network"` (or a `URLError` / timeout):
+  - **Antigravity (`agy` CLI & App):** Retry the exact same command with `BypassSandbox: true` (keeping `toolSummary` identical) via the normal approval prompt.
+  - **Other sandboxed hosts (e.g., Codex):** Request network escalation through your host's normal flow; if escalation is unavailable or denied, report the network block clearly instead of treating the group or artifact as missing.
 
 ## Commands
 
@@ -93,7 +100,7 @@ Returns both stable and pre-release versions, sorted by version number.
    python3 "${CLAUDE_SKILL_DIR}/scripts/google_maven_helper.py" latest androidx.compose compose-bom
    ```
 3. **Update versions** in build file
-4. **Run build** to verify: `./gradlew build`
+4. **Verify changes** by running the `build` skill (`/build-forge:build`, `$build-forge:build`, or skill `build` depending on your host)
 
 ## Version Filtering
 
@@ -103,6 +110,7 @@ Returns both stable and pre-release versions, sorted by version number.
 
 ## Error Handling
 
-- **Group not found:** Check spelling, use `search` to find correct group name
-- **Artifact not found:** Use `artifacts <group>` to list available artifacts
-- **Network errors:** Check internet connectivity
+The script prints JSON with `"success": false` and `"error_type"` and exits with status code `1`:
+- **Not found (`"error_type": "not_found"`):** Group or artifact not found — check spelling, use `search` to find the correct group name, or use `artifacts <group>` to list available artifacts.
+- **Network errors (`"error_type": "network"` / `URLError`):** In sandboxed terminals (such as Antigravity), retry with `BypassSandbox: true` (keeping `toolSummary` identical) or request network escalation; otherwise check internet connectivity. Never treat a network error as "group not found".
+- **HTTP or XML parse errors (`"error_type": "http"` or `"parse"`):** Inspect the `error` field and verify `https://dl.google.com/dl/android/maven2` availability.

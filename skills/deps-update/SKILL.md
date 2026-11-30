@@ -7,7 +7,7 @@ Update project dependencies.
 
 ## Step 1: Detect stack
 
-Determine project stack by checking CLAUDE.md and project files:
+Determine project stack by checking project instruction files (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, whichever exist) and project files:
 - `pom.xml` → **maven-java**
 - `build.gradle(.kts)` + `AndroidManifest.xml` → **gradle-android**
 - `build.gradle.kts` + `.kt` files → **gradle-kotlin**
@@ -18,41 +18,60 @@ Determine project stack by checking CLAUDE.md and project files:
 ### Gradle projects (gradle-android, gradle-kotlin, gradle-java)
 
 #### 2a. Gradle Plugins
-Use skill **build-forge:gradle-plugin-updater**:
-- Check plugins in `build.gradle.kts` and `settings.gradle.kts`
+Use skill **`gradle-plugin-updater`** (`build-forge:gradle-plugin-updater`):
+- Check plugins in `build.gradle(.kts)` and `settings.gradle(.kts)`
 - Update to latest stable versions
 
 #### 2b. AndroidX/Google Libraries (gradle-android only)
-Use skill **build-forge:google-maven-updater**:
+Use skill **`google-maven-updater`** (`build-forge:google-maven-updater`):
 - Check AndroidX dependencies (androidx.*, Compose BOM)
 - Check Google libraries (Material, Play Services, Firebase)
 - Update to latest stable versions
 
 #### 2c. Other Libraries
-Use MCP **sonatype-mcp** (getRecommendedComponentVersions):
-- Check dependencies in `build.gradle.kts` of all modules
-- Update to recommended versions
+Use MCP **`sonatype-mcp`** (see [Using MCP `sonatype-mcp`](#using-mcp-sonatype-mcp) below):
+- Check dependencies in `build.gradle(.kts)` of all modules
+- Call `getLatestComponentVersion` first as the primary version source of truth; optionally follow with `getRecommendedComponentVersions` for security/quality details
+- Update to latest stable compatible versions
+- If `sonatype-mcp` is unavailable, skip this step cleanly and list unchecked libraries under `## Not updated (reason)` as `sonatype-mcp not connected` (still complete steps 2a and 2b)
 
 ### Maven projects (maven-java)
 
 #### 2a. All Dependencies
-Use MCP **sonatype-mcp** (getRecommendedComponentVersions):
+Use MCP **`sonatype-mcp`** (see [Using MCP `sonatype-mcp`](#using-mcp-sonatype-mcp) below):
 - Check dependencies in `pom.xml` of all modules
-- Update to recommended versions
+- Call `getLatestComponentVersion` first as the primary version source of truth; optionally follow with `getRecommendedComponentVersions` for security/quality details
+- Update to latest stable compatible versions
+- If `sonatype-mcp` is unavailable, do not guess versions — report unchecked libraries under `## Not updated (reason)` as `sonatype-mcp not connected`
+
+## Using MCP `sonatype-mcp`
+
+| Harness | Discovery & Invocation |
+|---------|------------------------|
+| **Claude Code** | `mcp__sonatype-mcp__<tool>` (e.g., `mcp__sonatype-mcp__getLatestComponentVersion`) |
+| **Antigravity (`agy` CLI & App)** | Check `# sonatype-mcp` in `<mcp_servers>`. For Lazy tools (default), read `<appDataDir>/mcp/sonatype-mcp/<tool>.json` and call `call_mcp_tool(ServerName: "sonatype-mcp", ToolName: "<tool>", Arguments: ...)`; call directly if listed under `Eager:`. |
+| **Codex** | `mcp__sonatype_mcp__<tool>` |
+| **Grok** | `sonatype-mcp__<tool>` via `use_tool` (check availability with `search_tool`) |
+| **Other harnesses** | Invoke `getLatestComponentVersion` / `getRecommendedComponentVersions` on the `sonatype-mcp` MCP server through the host's MCP mechanism |
+
+**Version check algorithm:**
+1. **Primary (`getLatestComponentVersion`):** Always call `getLatestComponentVersion` first as the source of truth for whether a newer version exists.
+2. **Optional (`getRecommendedComponentVersions`):** Call only for additional security/quality details (CVEs, license, trust score). Never rely on `getRecommendedComponentVersions` alone to detect updates — `toVersions` can be empty even when a newer version is available.
+3. **Graceful skip when unavailable:** If `sonatype-mcp` is not connected in your harness, never guess or fabricate versions. Skip `sonatype-mcp` checks and list those libraries under `## Not updated (reason)` with reason `sonatype-mcp not connected`, while still running Gradle Plugin Portal (`gradle-plugin-updater`) and Google Maven (`google-maven-updater`) updates.
 
 ## Files to check
 
 **Gradle:**
-- `build.gradle.kts` (root)
-- `settings.gradle.kts`
-- `**/build.gradle.kts` (all modules)
+- `build.gradle` / `build.gradle.kts` (root)
+- `settings.gradle` / `settings.gradle.kts`
+- `**/build.gradle` / `**/build.gradle.kts` (all modules)
 
 **Maven:**
 - `pom.xml` (root)
 - `**/pom.xml` (all modules)
 
 ## After update
-1. Run `/build-forge:build` to verify compatibility
+1. Run the `build` skill (`/build-forge:build`, `$build-forge:build`, or skill `build` depending on your host) to verify compatibility
 2. On errors — rollback problematic dependency
 
 ## Output format
