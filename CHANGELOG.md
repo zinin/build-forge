@@ -19,7 +19,7 @@ All notable changes to build-forge will be documented here.
 
 ### Fixed
 - **`google_maven_helper.py` error discrimination and exit codes:** distinguishes HTTP 404 (`"not_found"`), non-404 HTTP errors (`"http"`), network/timeout/`HTTPException` errors (`"network"`), and XML parse errors (`"parse"`) via `"error_type"`, propagates errors in `groups` and `search` instead of reporting `"success": true, "total": 0` or misreporting network blocks as `"Group not found"`, and exits with code `1` on failures while still printing JSON to stdout.
-- **`gradle_plugin_helper.py` error discrimination and exit codes:** reports `"error_type"` (`"not_found"`, `"http"`, `"network"`, `"unexpected"`), classifies `TimeoutError`/`OSError`/`HTTPException` as `"network"`, and exits with code `1` whenever `"success"` is `false`.
+- **`gradle_plugin_helper.py` error discrimination and exit codes:** reports `"error_type"` (`"not_found"`, `"http"`, `"network"`, `"parse"`, `"unexpected"`), classifies `TimeoutError`/`OSError`/`HTTPException` as `"network"`, and exits with code `1` whenever `"success"` is `false`; `versions` reports `"parse"` instead of guessing a version from page text when the page has neither version links nor the `plugin-id-version` tag.
 - **`deps-update` MCP version check ordering:** aligned Gradle (`2c`) and Maven (`2a`) dependency checks to call `getLatestComponentVersion` first as the version source of truth and treat `getRecommendedComponentVersions` as optional, avoiding missed updates when `toVersions` is empty.
 - **`gradle-plugin-updater` tool wording:** replaced legacy `view` / `str_replace` references with harness-agnostic wording.
 

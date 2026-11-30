@@ -19,7 +19,6 @@ class PluginVersionParser(HTMLParser):
         super().__init__()
         self.plugin_id = plugin_id
         self.versions = []
-        self.latest_version = None
         self.in_version_section = False
         self.current_version = None
 
@@ -35,19 +34,6 @@ class PluginVersionParser(HTMLParser):
                 version = match.group(1)
                 if version and version not in self.versions:
                     self.versions.append(version)
-
-    def handle_data(self, data):
-        # Try to find latest version from page text
-        data = data.strip()
-        if data and not self.latest_version:
-            # Look for version patterns like "2.2.0" or "1.0.0-beta"
-            version_pattern = r'\d+\.\d+[\.\d\w-]*'
-            match = re.search(version_pattern, data)
-            if match and len(self.versions) == 0:
-                potential_version = match.group(0)
-                # Basic validation - should start with digit
-                if potential_version[0].isdigit():
-                    self.latest_version = potential_version
 
 
 class PluginSearchParser(HTMLParser):
@@ -177,11 +163,22 @@ def get_plugin_versions(plugin_id):
             latest_from_tag = latest_match.group(1)
             if latest_from_tag not in parser.versions:
                 parser.versions.insert(0, latest_from_tag)
-            if not parser.latest_version:
-                parser.latest_version = latest_from_tag
 
         # Determine latest version (first version in list from HTML order)
-        latest = (parser.versions[0] if parser.versions else None) or parser.latest_version
+        if not parser.versions:
+            return {
+                'success': False,
+                'error_type': 'parse',
+                'error': (
+                    'No version information on the plugin page (no /plugin/<id>/<version> links '
+                    'and no plugin-id-version tag); the page may not be a Gradle Plugin Portal '
+                    'plugin page or its format changed'
+                ),
+                'plugin_id': plugin_id,
+                'plugin_url': url,
+            }
+
+        latest = parser.versions[0]
 
         return {
             'success': True,

@@ -80,8 +80,9 @@ class TestGradlePluginHelper(unittest.TestCase):
         self.assertEqual(result["versions"][:2], ["3.0.2", "3.0.1"])
 
     def test_get_plugin_versions_quotes_plugin_id(self):
+        html = '<html><body><p id="plugin-id-version">1.0.0</p></body></html>'
         with patch.object(
-            self.helper, "urlopen", return_value=make_urlopen_response("<html></html>")
+            self.helper, "urlopen", return_value=make_urlopen_response(html)
         ) as mock_urlopen:
             result = self.helper.get_plugin_versions("bad id")
 
@@ -90,6 +91,17 @@ class TestGradlePluginHelper(unittest.TestCase):
         mock_urlopen.assert_called_once()
         req = mock_urlopen.call_args[0][0]
         self.assertEqual(req.full_url, "https://plugins.gradle.org/plugin/bad%20id")
+
+    def test_get_plugin_versions_page_without_version_info_is_parse_error(self):
+        html = "<html><body><p>Proxy at 10.0.0.1 is unavailable</p></body></html>"
+        with patch.object(
+            self.helper, "urlopen", return_value=make_urlopen_response(html)
+        ):
+            result = self.helper.get_plugin_versions("org.liquibase.gradle")
+
+        self.assertIs(result["success"], False)
+        self.assertEqual(result["error_type"], "parse")
+        self.assertNotIn("latest_version", result)
 
     def _assert_error_cases(self, url, call_fn):
         cases = [

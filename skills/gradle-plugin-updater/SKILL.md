@@ -233,7 +233,7 @@ Use descriptive search terms:
 If the script fails, it prints JSON with `"success": false` and `"error_type"` and exits with status code `1`:
 - **Network errors (`"error_type": "network"` / `URLError`):** In sandboxed terminals (such as Antigravity), retry with `BypassSandbox: true` (keeping `toolSummary` identical) or request network escalation; otherwise check internet connectivity.
 - **Plugin not found (`"error_type": "not_found"`):** Verify the plugin ID spelling or use `search`.
-- **HTTP or unexpected errors (`"error_type": "http"` or `"unexpected"`):** Inspect the `error` field; if the portal HTML structure changed, manual verification is needed.
+- **HTTP, parse or unexpected errors (`"error_type": "http"`, `"parse"` or `"unexpected"`):** Inspect the `error` field. `"parse"` means the fetched page carried no version information (a proxy or captive page, or a changed portal format) — never take a version from it; verify manually.
 - **Usage errors (`"error_type": "usage"`):** Missing arguments or an unknown command — fix the command line.
 
 For detailed reference information, see `${CLAUDE_SKILL_DIR}/references/gradle_plugin_portal.md` (or `<skill-dir>/references/gradle_plugin_portal.md` when `${CLAUDE_SKILL_DIR}` is unexpanded).
