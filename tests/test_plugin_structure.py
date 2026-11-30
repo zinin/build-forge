@@ -277,6 +277,8 @@ class TestPluginStructure(unittest.TestCase):
         self.assertIn("never edit", lowered)
         self.assertIn("never install", lowered)
         self.assertIn("never manage", lowered)
+        self.assertIn("npm ci", text)
+        self.assertIn("--frozen-lockfile", text)
 
         # Verbatim recovery phrases and stack flags
         self.assertIn("safe to retry", text)

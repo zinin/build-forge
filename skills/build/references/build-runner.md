@@ -43,7 +43,7 @@ These rules apply to EVERY build/test/lint command you run — including exact c
 
 ### Non-Destructive Contract (All Harnesses)
 
-1. **Never edit, create, or delete project files.** Do not modify repository source or config files — only allow file outputs produced by explicitly requested build or auto-format commands (such as `./gradlew ktlintFormat` or `ruff check --fix .`).
+1. **Never edit, create, or delete project files.** Do not modify repository source or config files. The only file outputs allowed are those of explicitly requested build or auto-format commands (such as `./gradlew ktlintFormat` or `ruff check --fix .`) and of the dependency install this protocol prescribes for a missing Node.js `node_modules/` — the `node_modules/` directory, plus a new lockfile only when the project had none (see Node.js Stack → Auto-install Dependencies). Never let an install rewrite an existing lockfile.
 2. **Never install a missing tool.** When a command fails because a tool is not installed (`command not found`, `No module named pytest`), never run `sudo`, a system package manager, or a tool install command (`apt-get`, `brew`, `pip install`, `npm install -g`, `go install`, …) to get it: report `BUILD FAILED` naming the missing tool and stop — installing it is the user's decision. Stack dependency installs documented in the stack sections (such as `<pm> install` for a missing Node.js `node_modules/`) remain allowed.
 3. **Never manage build daemons yourself.** Never run `gradlew --stop`, never kill processes, and never delete `*.lock` files. Diagnose and report `INFRASTRUCTURE FAILURE` (see Infrastructure Failures); recovery is the caller's decision.
 
@@ -291,7 +291,9 @@ export JAVA_HOME=/usr/lib/jvm/zulu<VERSION> && mvn -B compile
 
 ### Auto-install Dependencies
 
-If `node_modules/` directory does not exist, run `<pm> install` first (where `<pm>` is the detected package manager).
+If the `node_modules/` directory does not exist, install dependencies first without rewriting the project's lockfile:
+- **A lockfile exists:** run the lockfile-preserving install of the detected package manager — `npm ci` (npm), `yarn install --frozen-lockfile` (yarn), `pnpm install --frozen-lockfile` (pnpm), or `bun install --frozen-lockfile` (bun). If it fails because the lockfile is out of sync with `package.json`, do not fall back to a plain install: report `BUILD FAILED` stating that the lockfile is out of sync and must be updated by the user.
+- **No lockfile exists:** run `<pm> install` (where `<pm>` is the detected package manager) and state in your report that it created a new lockfile, naming it.
 
 ### Read Available Scripts
 
