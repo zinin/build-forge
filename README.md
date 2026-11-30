@@ -54,9 +54,14 @@ or in `~/.gemini/config/mcp_config.json` / `.agents/mcp_config.json`.
 
 Grok loads plugins installed by Claude Code (`~/.claude/plugins/installed_plugins.json`);
 without Claude Code, install directly with `grok plugin install zinin/build-forge`.
-`/build-forge:build` attempts `spawn_subagent` with `subagent_type: "build-forge:build-runner"`
-and falls back to a general-purpose subagent following `skills/build/references/build-runner.md`
-if the typed agent is not loaded.
+Grok does not load the typed `build-forge:build-runner` from this plugin: it ignores file
+paths in the manifest's `"agents"` field (checked with Grok 1.0.88), while Claude Code
+requires a file path there. `/build-forge:build` still tries `spawn_subagent` with
+`subagent_type: "build-forge:build-runner"` first and in practice runs a general-purpose
+subagent; either way the runner's prompt carries the path of
+`skills/build/references/build-runner.md` (read in full) and its Non-Destructive Contract
+verbatim. Grok did not enforce the runner's `tools:` allowlist anyway, so the contract is
+what keeps the runner from installing tools or managing daemons.
 
 ### Codex
 
