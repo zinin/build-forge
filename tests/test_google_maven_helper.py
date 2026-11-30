@@ -1,3 +1,4 @@
+import http.client
 import importlib.util
 import io
 import json
@@ -5,7 +6,7 @@ import pathlib
 import sys
 import unittest
 import urllib.error
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from unittest.mock import MagicMock, patch
 
 HELPER_PATH = (
@@ -65,6 +66,35 @@ class TestGoogleMavenHelper(unittest.TestCase):
         self.assertIs(result["success"], False)
         self.assertEqual(result["error_type"], "network")
         self.assertIn("Network error", result["error"])
+
+    def test_groups_http_404_and_http_exception(self):
+        with self.subTest("master-index 404"):
+            err_404 = urllib.error.HTTPError(
+                "https://dl.google.com/dl/android/maven2/master-index.xml",
+                404,
+                "Not Found",
+                {},
+                None,
+            )
+            with patch.object(
+                self.helper.urllib.request, "urlopen", side_effect=err_404
+            ):
+                result = self.helper.get_all_groups()
+
+            self.assertIs(result["success"], False)
+            self.assertEqual(result["error_type"], "not_found")
+
+        with self.subTest("http.client.IncompleteRead"):
+            with patch.object(
+                self.helper.urllib.request,
+                "urlopen",
+                side_effect=http.client.IncompleteRead(b"partial"),
+            ):
+                result = self.helper.get_all_groups()
+
+            self.assertIs(result["success"], False)
+            self.assertEqual(result["error_type"], "network")
+            self.assertIn("Network error", result["error"])
 
     def test_search_success(self):
         xml_body = b"<metadata><androidx.core/><androidx.compose.ui/><com.google.android.material/></metadata>"
@@ -195,22 +225,43 @@ class TestGoogleMavenHelper(unittest.TestCase):
         self.assertIs(missing_versions["success"], False)
         self.assertEqual(missing_versions["error_type"], "not_found")
 
+    def test_latest_empty_versions_returns_not_found(self):
+        xml_body = b'<androidx.core><core-ktx versions=""/></androidx.core>'
+        with patch.object(
+            self.helper.urllib.request,
+            "urlopen",
+            return_value=make_urlopen_response(xml_body),
+        ):
+            result = self.helper.get_latest_version("androidx.core", "core-ktx")
+
+        self.assertIs(result["success"], False)
+        self.assertEqual(result["error_type"], "not_found")
+        self.assertIn("No versions found", result["error"])
+
     def test_cli_exits_nonzero_on_failure_and_zero_on_success(self):
         with self.subTest("latest network failure"):
             stdout = io.StringIO()
-            with (
-                patch.object(
-                    sys,
-                    "argv",
-                    ["google_maven_helper.py", "latest", "androidx.core", "core-ktx"],
-                ),
-                patch.object(
-                    self.helper.urllib.request,
-                    "urlopen",
-                    side_effect=urllib.error.URLError("Network is unreachable"),
-                ),
-                redirect_stdout(stdout),
-            ):
+            with ExitStack() as stack:
+                stack.enter_context(
+                    patch.object(
+                        sys,
+                        "argv",
+                        [
+                            "google_maven_helper.py",
+                            "latest",
+                            "androidx.core",
+                            "core-ktx",
+                        ],
+                    )
+                )
+                stack.enter_context(
+                    patch.object(
+                        self.helper.urllib.request,
+                        "urlopen",
+                        side_effect=urllib.error.URLError("Network is unreachable"),
+                    )
+                )
+                stack.enter_context(redirect_stdout(stdout))
                 with self.assertRaises(SystemExit) as ctx:
                     self.helper.main()
 
@@ -226,19 +277,27 @@ class TestGoogleMavenHelper(unittest.TestCase):
                 b"</androidx.core>"
             )
             stdout = io.StringIO()
-            with (
-                patch.object(
-                    sys,
-                    "argv",
-                    ["google_maven_helper.py", "latest", "androidx.core", "core-ktx"],
-                ),
-                patch.object(
-                    self.helper.urllib.request,
-                    "urlopen",
-                    return_value=make_urlopen_response(xml_body),
-                ),
-                redirect_stdout(stdout),
-            ):
+            with ExitStack() as stack:
+                stack.enter_context(
+                    patch.object(
+                        sys,
+                        "argv",
+                        [
+                            "google_maven_helper.py",
+                            "latest",
+                            "androidx.core",
+                            "core-ktx",
+                        ],
+                    )
+                )
+                stack.enter_context(
+                    patch.object(
+                        self.helper.urllib.request,
+                        "urlopen",
+                        return_value=make_urlopen_response(xml_body),
+                    )
+                )
+                stack.enter_context(redirect_stdout(stdout))
                 try:
                     self.helper.main()
                 except SystemExit as exc:
@@ -256,15 +315,16 @@ class TestGoogleMavenHelper(unittest.TestCase):
         ):
             with self.subTest(command=argv[1]):
                 stdout = io.StringIO()
-                with (
-                    patch.object(sys, "argv", argv),
-                    patch.object(
-                        self.helper.urllib.request,
-                        "urlopen",
-                        side_effect=urllib.error.URLError("Network is unreachable"),
-                    ),
-                    redirect_stdout(stdout),
-                ):
+                with ExitStack() as stack:
+                    stack.enter_context(patch.object(sys, "argv", argv))
+                    stack.enter_context(
+                        patch.object(
+                            self.helper.urllib.request,
+                            "urlopen",
+                            side_effect=urllib.error.URLError("Network is unreachable"),
+                        )
+                    )
+                    stack.enter_context(redirect_stdout(stdout))
                     with self.assertRaises(SystemExit) as ctx:
                         self.helper.main()
 

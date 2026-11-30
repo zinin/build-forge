@@ -17,6 +17,7 @@ Usage:
     python3 google_maven_helper.py latest <group> <artifact>    # Get latest stable version
 """
 
+import http.client
 import sys
 import json
 import re
@@ -53,7 +54,7 @@ def fetch_xml(url: str) -> ET.Element:
         if code == 404:
             raise MavenNotFoundError(f"Resource not found (HTTP 404): {url}") from e
         raise MavenFetchError(f"HTTP error {code}: {reason}", "http") from e
-    except (urllib.error.URLError, TimeoutError, OSError) as e:
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as e:
         raise MavenFetchError(f"Network error: {getattr(e, 'reason', e)}", "network") from e
     except ET.ParseError as e:
         raise MavenFetchError(f"XML parse error: {e}", "parse") from e
