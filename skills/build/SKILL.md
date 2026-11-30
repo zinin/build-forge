@@ -5,13 +5,21 @@ description: "Run build/test/lint tasks for JVM (Gradle, Maven), Node.js (npm, y
 
 # Build
 
-Run build, test, or lint tasks by dispatching the **build-runner** agent.
+Run build, test, or lint tasks by dispatching the **build-runner** agent (or following the harness fallback hierarchy below).
 
 ## Protocol
 
 ### Step 1: Dispatch build-runner agent
 
-Launch the `build-runner` agent via the Task tool with `subagent_type: "build-forge:build-runner"`. On Grok: `spawn_subagent` instead of Task, with `subagent_type: "build-forge:build-runner"` — Grok accepts the key although its schema does not list it. Never substitute a general-purpose agent for the runner — it lacks the runner's `tools:` allowlist; if the call with the type fails, stop and tell the user.
+Choose the dispatch tier that matches your harness:
+
+**Locating `references/build-runner.md` (tiers 3–5):** Read `${CLAUDE_SKILL_DIR}/references/build-runner.md`. If `${CLAUDE_SKILL_DIR}` was not pre-expanded by your harness, resolve this skill's directory from the path of this `SKILL.md` file (for example, the path listed in `<skills>`) and read `<skill-dir>/references/build-runner.md`.
+
+1. **Claude Code:** Dispatch via the `Agent` / `Task` tool with `subagent_type: "build-forge:build-runner"`. Never substitute a general-purpose agent in Claude Code — it lacks the runner's `tools:` allowlist; if `build-forge:build-runner` is unavailable in Claude Code, stop and report the broken plugin load to the user.
+2. **Grok:** Attempt `spawn_subagent` with `subagent_type: "build-forge:build-runner"` (Grok accepts the key although its schema may not list it). If the typed call fails (for example, if `"agents"` in the plugin manifest was not loaded), fall back to tier 4 below.
+3. **Antigravity (`agy` CLI & App):** Read `references/build-runner.md` from this skill's directory, then call `invoke_subagent` with `TypeName: "self"`, `Model: "flash"`, `Role: "Build Runner"`, and `Prompt` containing the full protocol from `references/build-runner.md` plus the user's build task (and any known stack context). End your turn without polling and wait for the subagent's reply.
+4. **Other harnesses with subagents (Codex, OpenCode, etc.):** Read `references/build-runner.md` from this skill's directory, then dispatch a general-purpose subagent whose prompt includes the full protocol, the explicit non-destructive contract, and the user's build task (plus known stack context).
+5. **Harnesses without subagents:** Read `references/build-runner.md` from this skill's directory and execute the build directly in the current session following the exact same protocol, non-destructive constraints, and output format; note in your report that no isolated subagent was available.
 
 Pass the user's requested task in the prompt. Examples:
 
@@ -48,9 +56,9 @@ Pass the user's requested task in the prompt. Examples:
 - User says "build" (no obvious stack) → prompt: "Build the project"
 - User says "run tests" (no obvious stack) → prompt: "Run tests"
 
-The agent will auto-detect the project stack. If you know the stack from context, include it in the prompt for faster execution.
+The runner will auto-detect the project stack. If you know the stack from context, include it in the prompt for faster execution.
 
-**Do not run ANY build/test/lint/type-check command directly — always delegate to build-runner agent. This includes not only the tools listed above, but also vue-tsc, tsc, eslint, prettier, cargo, and any other command whose purpose is building, testing, linting, or verifying code.**
+**Do not run ANY build/test/lint/type-check command directly when a subagent mechanism is available — always delegate via Step 1. This includes not only the tools listed above, but also vue-tsc, tsc, eslint, prettier, cargo, and any other command whose purpose is building, testing, linting, or verifying code.**
 
 ### Dispatch discipline
 
@@ -60,7 +68,7 @@ The agent will auto-detect the project stack. If you know the stack from context
 
 ### Step 2: Handle agent result
 
-(All build-runner dispatches below use the Task tool with `subagent_type: "build-forge:build-runner"`; on Grok, `spawn_subagent` with the same `subagent_type`.)
+(All build-runner dispatches below use Step 1's harness dispatch.)
 
 **Success** — report success, show build time
 
@@ -87,7 +95,7 @@ The agent will auto-detect the project stack. If you know the stack from context
 
 **Dependency issues** (go) — suggest `go mod tidy`
 
-**Lint errors** (golangci-lint) — show violations, do not attempt to auto-fix
+**Lint errors** (golangci-lint) — show violations, do not attempt to fix
 
 **Dependency issues** (python) — suggest install command for detected package manager
 
@@ -102,18 +110,23 @@ The agent will auto-detect the project stack. If you know the stack from context
 
 ## Daemon Recovery Procedure
 
-Run in the MAIN session — the build-runner agent must never kill daemons. The commands below (`./gradlew --stop`, `jps`, `ps`, `kill`, `jstack`, `sleep`) are recovery commands, not build/test/lint commands: the "always delegate to build-runner" rule does NOT apply to them — run them directly, never dispatch them to build-runner. Use when an INFRASTRUCTURE FAILURE report says the lock owner is alive (or reports an orphaned background build), or when the user reports a stuck build:
+Run in the MAIN session — the build-runner agent must never kill daemons. The commands below (`./gradlew --stop`, `jps`, `ps`, `kill`, `jstack`, and cooldown waits) are recovery commands, not build/test/lint commands: the "always delegate to build-runner" rule does NOT apply to them — run them directly, never dispatch them to build-runner. Use when an INFRASTRUCTURE FAILURE report says the lock owner is alive (or reports an orphaned background build), or when the user reports a stuck build.
+
+**Harness notes:**
+- **Antigravity (`agy` CLI & App):** Run `jps`, `./gradlew --stop`, `ps`, `kill`, and `jstack` with `BypassSandbox: true` (keeping `toolSummary` identical if retrying after a sandbox block) so host daemons outside the sandbox are visible and signalable. For the 15 s and 20 s cooldown pauses in steps 4–5, use `schedule` (one-shot timer with `DurationSeconds: 15` and `DurationSeconds: 20`) instead of standalone shell `sleep`, and end your turn to wait for the timer wakeup.
+- **Claude Code:** Pass an explicit `600000` ms timeout on `./gradlew --stop`.
+- **Other sandboxed hosts (e.g., Codex):** Request sandbox escalation so host daemons are visible and signalable; if escalation is unavailable or denied, print the exact recovery steps below for the user to run manually.
 
 1. Run `jps -lv | grep -E 'GradleDaemon|KotlinCompileDaemon'` and note the list (to compare after `--stop`).
-2. Run `./gradlew --stop` in the project directory. This stops EVERY Gradle daemon of this Gradle version on the host — daemons of other projects and IDEs on the same version included (the daemon is shared by version, not by project) — and it does NOT spare busy ones: a busy daemon aborts its in-flight build, failing that build with `Gradle build daemon has been stopped: stop command received`. That collateral is acceptable on a single-project host: recovery runs precisely because a hung daemon holding a global `~/.gradle` lock is already wedging the builds that share it. A hung daemon also does not acknowledge the stop request, so `--stop` can run for minutes — give the call a generous explicit timeout (600000 ms), and if it is moved to the background anyway, do not wait for it: proceed to step 3 (steps 3–4 deal with the unresponsive owner directly). On a shared multi-project host, aborting neighbors' builds may be unacceptable — when the report names a live owner PID, skip `--stop` and go straight to the identity-checked owner kill in steps 3–4. If the project has no `gradlew` wrapper, skip this step.
+2. Run `./gradlew --stop` in the project directory. This stops EVERY Gradle daemon of this Gradle version on the host — daemons of other projects and IDEs on the same version included (the daemon is shared by version, not by project) — and it does NOT spare busy ones: a busy daemon aborts its in-flight build, failing that build with `Gradle build daemon has been stopped: stop command received`. That collateral is acceptable on a single-project host: recovery runs precisely because a hung daemon holding a global `~/.gradle` lock is already wedging the builds that share it. A hung daemon also does not acknowledge the stop request, so `--stop` can run for minutes — give the call a generous explicit timeout (`600000` ms in Claude Code), and if it is moved to the background anyway, do not wait for it: proceed to step 3 (steps 3–4 deal with the unresponsive owner directly). On a shared multi-project host, aborting neighbors' builds may be unacceptable — when the report names a live owner PID, skip `--stop` and go straight to the identity-checked owner kill in steps 3–4. If the project has no `gradlew` wrapper, skip this step.
 3. Target ONLY the lock owner from the agent's report: run `ps -o pid,stat,args -p <owner pid>` and confirm it is still a Gradle/Kotlin daemon (guards against PID reuse; the command line does not reveal which project owns it). If it belongs to another project, an IDE, or another session — do NOT kill it; report to the user and ask. If the report has no owner PID (orphaned background build, manual trigger) — skip steps 3–4: `--stop` plus the pause usually suffices, and a persisting hang will surface a lock owner on the retry.
-4. If confirmed and still alive: `kill <owner pid>`; run `sleep 15`; if it survives — `kill -9 <owner pid>`.
-5. Run `sleep 20` before retrying — a cancelled daemon is not reused, and an instant retry spawns extra cold daemons.
-6. Dispatch ONE retry via build-runner. The retry will be slow (cold Gradle and Kotlin daemons) — slow is not hung. If it fails with ANOTHER live lock owner: repeat the identity check from step 3 for the new PID once, then stop — report to the user instead of looping. If it hangs again: find the daemon PID via `jps` and capture `jstack <pid> | head -200`, then report to the user.
+4. If confirmed and still alive: `kill <owner pid>`; wait 15 seconds (`sleep 15`, or a `schedule` one-shot timer with `DurationSeconds: 15` in Antigravity); if it survives — `kill -9 <owner pid>`.
+5. Wait 20 seconds (`sleep 20`, or a `schedule` one-shot timer with `DurationSeconds: 20` in Antigravity) before retrying — a cancelled daemon is not reused, and an instant retry spawns extra cold daemons.
+6. Dispatch ONE retry via Step 1's harness dispatch. The retry will be slow (cold Gradle and Kotlin daemons) — slow is not hung. If it fails with ANOTHER live lock owner: repeat the identity check from step 3 for the new PID once, then stop — report to the user instead of looping. If it hangs again: find the daemon PID via `jps` and capture `jstack <pid> | head -200`, then report to the user.
 
 ## Limitations
 - Maximum 4 build runs total per skill invocation: up to 3 attempts on build/code errors plus at most 1 retry after an INFRASTRUCTURE FAILURE. Auto-fix commands (`ktlintFormat`, `ruff check --fix .`) do not count as build runs.
-- Dispatch is strictly sequential — one build-runner at a time. This protects against self-duplication only: other Claude sessions, IDEs and terminals still share `~/.gradle`.
+- Dispatch is strictly sequential — one build-runner at a time. This protects against self-duplication only: other agent sessions, IDEs and terminals still share `~/.gradle`.
 - Never dispatch long-running/watch commands (`bootRun`, `--continuous`, dev servers) to build-runner — they never finish and break the wait protocol.
 - No dispatch timeout: if build-runner itself hangs (harness/model error), the skill cannot detect it — known limitation.
 - Each run — new agent with clean context
