@@ -83,6 +83,7 @@ Clone the repository and symlink the skill directories into `~/.agents/skills/`:
 
 ```bash
 git clone https://github.com/zinin/build-forge.git /path/to/build-forge
+mkdir -p ~/.agents/skills
 ln -s /path/to/build-forge/skills/build ~/.agents/skills/build
 ln -s /path/to/build-forge/skills/deps-update ~/.agents/skills/deps-update
 ln -s /path/to/build-forge/skills/gradle-plugin-updater ~/.agents/skills/gradle-plugin-updater
@@ -150,14 +151,16 @@ settings (the background-build polling protocol relies on Claude Code ≥ 2.1.21
 ### Antigravity (`agy` CLI and App)
 
 - **Terminal sandbox (`BypassSandbox: true`)** — the default sandbox blocks outbound
-  network and paths outside the workspace and `/tmp`. Skills try sandboxed execution first
-  and request `BypassSandbox: true` (keeping `toolSummary` identical) when:
-  - Builds need `~/.gradle`, `~/.m2`, external JDKs, Gradle daemon sockets, or network
-    dependency downloads.
-  - Updater helper scripts fail with `"error_type": "network"` fetching `dl.google.com`
-    or `plugins.gradle.org`.
-  - Daemon diagnostics or recovery (`jps`, `./gradlew --stop`, `ps`, `kill`, `jstack`)
-    need to inspect or signal host daemons outside the sandbox.
+  network and paths outside the workspace and `/tmp`:
+  - **Try sandboxed first, then retry with `BypassSandbox: true`** (keeping `toolSummary`
+    identical) when builds need `~/.gradle`, `~/.m2`, external JDKs, Gradle daemon
+    sockets, or network dependency downloads; when updater helper scripts fail with
+    `"error_type": "network"` fetching `dl.google.com` or `plugins.gradle.org`; or when
+    `build-runner` diagnostics (`ps`, `jps`, `jstack`) cannot see host daemons outside
+    the sandbox.
+  - **Run with `BypassSandbox: true` directly** in the main-session Daemon Recovery
+    Procedure (`jps`, `./gradlew --stop`, `ps`, `kill`, `jstack`) so host daemons
+    outside the sandbox are visible and signalable.
 - **Async builds & cooldowns** — `build-runner` runs builds via `run_command` with
   `WaitMsBeforeAsync: 10000` and `NotificationTimeoutSeconds: 600`, waits reactively
   without shell `sleep` polling, and inspects progress via `manage_task`; Daemon Recovery
