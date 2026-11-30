@@ -242,6 +242,7 @@ class TestPluginStructure(unittest.TestCase):
         self.assertIn("`schedule`", text)
         self.assertIn("TimerCondition", text)
         self.assertIn('Prompt: "', text)
+        self.assertIn("send_message", text)
         self.assertNotIn("only if another status check is needed", text)
         self.assertNotIn("BypassSandbox: false", text)
         self.assertIn("omit `BypassSandbox`", text)
@@ -335,6 +336,8 @@ class TestPluginStructure(unittest.TestCase):
         self.assertIn("DurationSeconds: 15", text)
         self.assertIn("DurationSeconds: 20", text)
         self.assertIn('Prompt: "', text)
+        self.assertIn("send_message", text)
+        self.assertIn('TimerCondition: "<subagent id>"', text)
         self.assertIn("600000", text)
 
         # Harness-agnostic limitation wording

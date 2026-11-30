@@ -167,7 +167,10 @@ settings (the background-build polling protocol relies on Claude Code ≥ 2.1.21
   `WaitMsBeforeAsync: 10000` and `NotificationTimeoutSeconds: 600`, waits reactively
   without shell `sleep` polling, inspects progress via `manage_task`, and schedules a
   follow-up `schedule` timer if still running after the first 600 s notification; Daemon
-  Recovery uses `schedule` timers for its 15 s / 20 s cooldown pauses.
+  Recovery uses `schedule` timers for its 15 s / 20 s cooldown pauses. The `build` skill
+  waits for the `flash` runner with a bounded `schedule` timer on the subagent id
+  (25 minutes from dispatch), counts only a message that starts with a report header as
+  its result, and the runner delivers that report with `send_message`.
 
 ### Codex
 
