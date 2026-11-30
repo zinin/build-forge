@@ -2,7 +2,6 @@ import http.client
 import importlib.util
 import io
 import json
-import os
 import pathlib
 import sys
 import tempfile
@@ -80,13 +79,13 @@ class TestGradlePluginHelper(unittest.TestCase):
         self.assertEqual(result["latest_version"], "3.0.2")
         self.assertEqual(result["versions"][:2], ["3.0.2", "3.0.1"])
 
-    def test_versions_error_types_404_500_network_timeout_unexpected(self):
-        url = "https://plugins.gradle.org/plugin/org.liquibase.gradle"
+    def _assert_error_cases(self, url, call_fn):
         cases = [
             (
                 "not_found",
                 urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b"")),
                 "not_found",
+                "HTTP error 404:",
             ),
             (
                 "http_500",
@@ -94,55 +93,49 @@ class TestGradlePluginHelper(unittest.TestCase):
                     url, 500, "Internal Server Error", {}, io.BytesIO(b"")
                 ),
                 "http",
+                "HTTP error 500:",
             ),
-            ("url_error", urllib.error.URLError("DNS error"), "network"),
-            ("timeout", TimeoutError("timed out"), "network"),
+            ("url_error", urllib.error.URLError("DNS error"), "network", "URL error:"),
+            ("timeout", TimeoutError("timed out"), "network", "Network error:"),
+            (
+                "os_error",
+                OSError("connection reset"),
+                "network",
+                "Network error:",
+            ),
             (
                 "incomplete_read",
                 http.client.IncompleteRead(b"partial"),
                 "network",
+                "Network error:",
             ),
-            ("unexpected", RuntimeError("boom"), "unexpected"),
+            ("unexpected", RuntimeError("boom"), "unexpected", "Unexpected error:"),
         ]
-        for label, exc, expected_type in cases:
+        for label, exc, expected_type, expected_prefix in cases:
             with self.subTest(label=label):
                 with patch.object(self.helper, "urlopen", side_effect=exc):
-                    result = self.helper.get_plugin_versions("org.liquibase.gradle")
+                    result = call_fn()
 
                 self.assertIs(result["success"], False)
                 self.assertEqual(result.get("error_type"), expected_type)
+                self.assertTrue(
+                    result.get("error", "").startswith(expected_prefix),
+                    f"Expected error starting with {expected_prefix!r}, got {result.get('error')!r}",
+                )
+                if isinstance(exc, urllib.error.HTTPError):
+                    self.assertTrue(exc.fp.closed)
+
+    def test_versions_error_types_404_500_network_timeout_unexpected(self):
+        self._assert_error_cases(
+            "https://plugins.gradle.org/plugin/org.liquibase.gradle",
+            lambda: self.helper.get_plugin_versions("org.liquibase.gradle"),
+        )
 
     def test_search_error_types(self):
-        url = "https://plugins.gradle.org/search?term=liquibase"
-        cases = [
-            (
-                "not_found",
-                urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b"")),
-                "not_found",
-            ),
-            (
-                "http_500",
-                urllib.error.HTTPError(
-                    url, 500, "Internal Server Error", {}, io.BytesIO(b"")
-                ),
-                "http",
-            ),
-            ("url_error", urllib.error.URLError("DNS error"), "network"),
-            ("timeout", TimeoutError("timed out"), "network"),
-            (
-                "incomplete_read",
-                http.client.IncompleteRead(b"partial"),
-                "network",
-            ),
-            ("unexpected", RuntimeError("boom"), "unexpected"),
-        ]
-        for label, exc, expected_type in cases:
-            with self.subTest(label=label):
-                with patch.object(self.helper, "urlopen", side_effect=exc):
-                    result = self.helper.search_plugins("liquibase")
-
-                self.assertIs(result["success"], False)
-                self.assertEqual(result.get("error_type"), expected_type)
+        self._assert_error_cases(
+            "https://plugins.gradle.org/search?term=liquibase",
+            lambda: self.helper.search_plugins("liquibase"),
+        )
 
     def test_find_gradle_files_excludes_ignored_dirs(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -158,7 +151,9 @@ class TestGradlePluginHelper(unittest.TestCase):
 
             found = self.helper.find_gradle_files(tmpdir)
 
-        rel_found = sorted(os.path.relpath(p, tmpdir) for p in found)
+        rel_found = sorted(
+            pathlib.Path(p).relative_to(tmpdir).as_posix() for p in found
+        )
         self.assertEqual(rel_found, ["app/build.gradle", "build.gradle.kts"])
 
     def test_cli_exits_nonzero_on_failure_and_zero_on_success(self):
