@@ -319,6 +319,9 @@ class TestPluginStructure(unittest.TestCase):
         ):
             self.assertIn(marker, text)
 
+        self.assertIn("Runner prompt (tiers 3–4)", text)
+        self.assertIn("Non-Destructive Contract", text)
+
         # Direct-execution fallback when no subagent tool exists
         lowered = text.lower()
         self.assertTrue(

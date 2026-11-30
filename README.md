@@ -221,14 +221,15 @@ settings (the background-build polling protocol relies on Claude Code ≥ 2.1.21
     (`build-forge:build-runner`) on `model: haiku` with a 32-entry build/read-only `tools:`
     allowlist. Change `model:` in a fork (or use `claude --plugin-dir`) if you prefer another
     model — editing the installed marketplace cache does not persist across updates.
-  - In Antigravity, `skills/build/SKILL.md` reads `skills/build/references/build-runner.md`
-    and dispatches `invoke_subagent(TypeName: "self", Model: "flash", Role: "Build Runner", ...)`.
-    There is intentionally no root `agents/` directory so `.antigravity-plugin/plugin.json`
-    validates cleanly under `agy plugin validate . --strict` without surface-divergent
-    `tools:` frontmatter.
-  - Other hosts read `skills/build/references/build-runner.md` and run a general-purpose
-    subagent (or direct execution when no subagent tool exists) under the same
-    non-destructive behavioral contract.
+  - In Antigravity, `skills/build/SKILL.md` dispatches `invoke_subagent(TypeName: "self", Model: "flash", Role: "Build Runner", ...)`
+    with a prompt that gives the runner the absolute path of `skills/build/references/build-runner.md`
+    to read in full and carries the protocol's Non-Destructive Contract verbatim (the full
+    protocol is pasted in only if the runner cannot read the file). There is intentionally
+    no root `agents/` directory so `.antigravity-plugin/plugin.json` validates cleanly under
+    `agy plugin validate . --strict` without surface-divergent `tools:` frontmatter.
+  - Other hosts dispatch a general-purpose subagent with the same kind of prompt (or execute
+    `skills/build/references/build-runner.md` directly when no subagent tool exists) under
+    the same non-destructive behavioral contract.
 - **Defensive Zulu JDK lookup:** `build-runner` prefers `/usr/lib/jvm/zulu17|zulu21|zulu25`
   (Ubuntu + Azul Zulu layout), checking by reading `/usr/lib/jvm/zulu<VERSION>/release`
   (which follows symlinks) instead of relying on a file search before exporting
