@@ -375,12 +375,14 @@ class TestPluginStructure(unittest.TestCase):
         for skill_file in updater_skills:
             self.assertTrue(skill_file.is_file(), "Missing %s" % skill_file)
             text = skill_file.read_text(encoding="utf-8")
-            lowered = text.lower()
             self.assertIn("BypassSandbox: true", text, "Missing BypassSandbox retry in %s" % skill_file)
             self.assertIn("toolSummary", text, "Missing toolSummary guidance in %s" % skill_file)
-            self.assertIn("error_type", text, "Missing error_type guidance in %s" % skill_file)
+            self.assertIn(
+                '"error_type": "network"',
+                text,
+                'Missing paired JSON contract "error_type": "network" in %s' % skill_file,
+            )
             self.assertIn("URLError", text, "Missing URLError mention in %s" % skill_file)
-            self.assertIn("network", lowered, "Missing network error retry in %s" % skill_file)
             self.assertIn("build-forge:build", text, "Missing build-forge:build verification in %s" % skill_file)
             self.assertNotIn(
                 "./gradlew build",
@@ -389,11 +391,23 @@ class TestPluginStructure(unittest.TestCase):
             )
 
     def test_sonatype_mcp_multi_harness_and_graceful_skip(self):
-        mcp_skills = (
-            REPO_ROOT / "skills" / "gradle-plugin-updater" / "SKILL.md",
-            REPO_ROOT / "skills" / "deps-update" / "SKILL.md",
+        mcp_sections = (
+            (
+                REPO_ROOT / "skills" / "gradle-plugin-updater" / "SKILL.md",
+                (
+                    ("Step 1/Step 2 algorithm section", "Use this algorithm:", "### Where to Find GroupId/ArtifactId"),
+                ),
+            ),
+            (
+                REPO_ROOT / "skills" / "deps-update" / "SKILL.md",
+                (
+                    ("Gradle 2c section", "#### 2c. Other Libraries", "### Maven projects"),
+                    ("Maven 2a section", "#### 2a. All Dependencies", "## Using MCP"),
+                    ("Version check algorithm section", "**Version check algorithm:**", "## Files to check"),
+                ),
+            ),
         )
-        for skill_file in mcp_skills:
+        for skill_file, sections in mcp_sections:
             self.assertTrue(skill_file.is_file(), "Missing %s" % skill_file)
             text = skill_file.read_text(encoding="utf-8")
             lowered = text.lower()
@@ -413,12 +427,32 @@ class TestPluginStructure(unittest.TestCase):
                 re.search(r"(?<!mcp__)sonatype-mcp__", text),
                 "Missing Grok sonatype-mcp__ convention in %s" % skill_file,
             )
-            self.assertLess(
-                text.index("getLatestComponentVersion"),
-                text.index("getRecommendedComponentVersions"),
-                "getLatestComponentVersion must be primary (before getRecommendedComponentVersions) in %s"
-                % skill_file,
-            )
+            for section_name, start_marker, end_marker in sections:
+                self.assertIn(start_marker, text, "Missing %s start marker in %s" % (section_name, skill_file))
+                start_idx = text.index(start_marker)
+                end_idx = text.find(end_marker, start_idx + len(start_marker))
+                self.assertNotEqual(
+                    end_idx,
+                    -1,
+                    "Missing %s end marker %r in %s" % (section_name, end_marker, skill_file),
+                )
+                section = text[start_idx:end_idx]
+                self.assertIn(
+                    "getLatestComponentVersion",
+                    section,
+                    "Missing getLatestComponentVersion in %s of %s" % (section_name, skill_file),
+                )
+                self.assertIn(
+                    "getRecommendedComponentVersions",
+                    section,
+                    "Missing getRecommendedComponentVersions in %s of %s" % (section_name, skill_file),
+                )
+                self.assertLess(
+                    section.index("getLatestComponentVersion"),
+                    section.index("getRecommendedComponentVersions"),
+                    "getLatestComponentVersion must precede getRecommendedComponentVersions in %s of %s"
+                    % (section_name, skill_file),
+                )
             self.assertIn("skip", lowered, "Missing graceful skip guidance in %s" % skill_file)
             self.assertTrue(
                 "unavailable" in lowered or "not connected" in lowered,
