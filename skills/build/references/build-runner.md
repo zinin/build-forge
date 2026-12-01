@@ -156,28 +156,34 @@ Once stack is determined, follow the corresponding section below.
 
 Before running any JVM build command, determine whether the project requires a specific JDK version. Check sources in this priority order — stop as soon as a version or explicit JDK path is found:
 
-1. **Project instruction files (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`)** — read whichever exist and look for explicit Java/JDK version or `JAVA_HOME` path mentions (e.g., "Java 21", "JDK 17", or an explicit JDK directory path).
+1. **Project instruction files (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`)** — read whichever exist and look for explicit Java/JDK version or `JAVA_HOME` path mentions (e.g., "Java 21", "JDK 17", or an explicit JDK directory path). A version or path stated here is an **exact** requirement for the JDK that runs the build.
 2. **Build files** — search file contents to extract the version:
    - **Maven** (`pom.xml`): search for `<maven.compiler.release>`, `<maven.compiler.source>`, `<java.version>`
    - **Gradle** (`build.gradle`, `build.gradle.kts`): search for `jvmToolchain(N)`, `languageVersion.set(JavaLanguageVersion.of(N))`, `sourceCompatibility = JavaVersion.VERSION_N` (`JavaVersion.VERSION_1_8` for Java 8), `sourceCompatibility = 'N'`. When the argument is a version-catalog reference rather than a literal (e.g., `jvmToolchain(libs.versions.jdk.get().toInt())` or `JavaLanguageVersion.of(libs.versions.java.get())`), read that key under `[versions]` in `gradle/libs.versions.toml` (for example `jdk = "21"`; a dotted accessor such as `libs.versions.java.toolchain` may come from a key written `java-toolchain` or `java_toolchain`).
+   A build-file version is a compile target, not the JDK that must run Gradle or Maven: `jvmToolchain(N)` and `JavaLanguageVersion.of(N)` are a **toolchain** request (Gradle selects the compiling JDK itself; a build that declares a toolchain is a toolchain request even if it also sets `sourceCompatibility`), and every other declaration (`sourceCompatibility`, `<maven.compiler.release>`, `<maven.compiler.source>`, `<java.version>`) is a **minimum** — any JDK whose major version is `<N>` or newer can build it.
 3. **No version declared** — do not force an arbitrary fallback version: verify `java -version` succeeds and run the build with the environment's default JDK (if `java` is missing, report `BUILD FAILED` naming `java`).
 
-### Resolve JAVA_HOME (when a specific major version `<N>` or path is required)
+### Resolve JAVA_HOME
+
+Handle the version found above by its kind:
+
+- **Toolchain request:** do not resolve or export a `JAVA_HOME` for `<N>` — run Gradle with the environment's default JDK, as in source 3 above. Gradle's toolchain support selects (or provisions, when the project configures it) the JDK `<N>` that compiles the code, while the JVM running Gradle may be a different version (Gradle 9 itself needs Java 17 or later). If Gradle cannot resolve the toolchain, report its exact error.
+- **Minimum:** run step 2 below first. If the `java` on `PATH` has major version `<N>` or newer, export its `java.home` as step 2 describes and stop there. Otherwise continue with steps 3–6, looking for major version `<N>` first.
+- **Exact** (a version or path from project instruction files): run steps 1–6 below, accepting only major version `<N>`.
 
 Resolve `JAVA_HOME` defensively across platforms without running unlisted shell commands like `ls` or `test` (so restricted allowlists such as Claude Code's remain respected) and without ever attempting to text-read a `bin/java` binary:
 
 A probe that fails because its tool is absent (`java` not on `PATH`, `/usr/libexec/java_home` missing outside macOS) is not a missing-tool failure under Non-Destructive Contract rule 2 — skip that step and continue with the next one.
 
 1. **Explicit path from project instruction files:** if Step 2.1 named a JDK directory path, verify it by reading `<path>/release` with a file-read tool (reading follows symlinks). If it is readable — and, when Step 2.1 also stated a version `<N>`, its `JAVA_VERSION` matches `<N>` — export `JAVA_HOME=<path>` in all Gradle and Maven commands below and skip steps 2–5. Otherwise (unreadable, or a different version), note the path in Details and do not use it: if Step 2.1 stated a version `<N>`, continue with step 2; if it gave only a path, determine `<N>` from the build files (Step 2 source 2) and, when they declare none, follow source 3 (no version declared).
-2. **Current `java` on `PATH`:** run `java -XshowSettings:properties -version` — it prints the version banner plus the `java.home` property of the `java` on `PATH`. If its major version matches `<N>`, export `JAVA_HOME=<that java.home>` (for Java 8, where `java.home` ends in `/jre`, use its parent directory): Gradle and Maven use `JAVA_HOME` whenever it is set, so exporting it guarantees the build runs on the verified JDK regardless of any pre-existing `JAVA_HOME`.
+2. **Current `java` on `PATH`:** run `java -XshowSettings:properties -version` — it prints the version banner plus the `java.home` property of the `java` on `PATH`. If its major version matches `<N>` (for a minimum, `<N>` or newer), export `JAVA_HOME=<that java.home>` (for Java 8, where `java.home` ends in `/jre`, use its parent directory): Gradle and Maven use `JAVA_HOME` whenever it is set, so exporting it guarantees the build runs on the verified JDK regardless of any pre-existing `JAVA_HOME`.
 3. **macOS (`/usr/libexec/java_home`):** if `/usr/libexec/java_home` is available, run `/usr/libexec/java_home -F -v <N>` (use `-v 1.8` for Java 8; `-F` makes it fail instead of falling back to the default JVM when no JDK matches). If it exits 0 and prints a path, read `<printed path>/release` and export `JAVA_HOME=<printed path>` only when its `JAVA_VERSION` matches `<N>` (`"1.8..."` for Java 8); otherwise continue with step 4.
 4. **Gradle toolchain paths & standard JDK install roots:** look for a JDK whose plain-text `<dir>/release` file declares `JAVA_VERSION="<N>..."` (or `JAVA_VERSION="1.<N>..."` for Java 8):
    - Search `~/.gradle/gradle.properties` (if present) with a content-search tool (e.g., `Grep`) for the `org.gradle.java.installations.paths` line only — never read the whole file: it often holds credentials (repository passwords, tokens, `signing.password`). Check each listed path by reading `<dir>/release` directly (follows symlinks).
    - Search `<root>/*/release` and `<root>/*/Contents/Home/release` (macOS bundle layout) with a file-search tool under standard locations — `/usr/lib/jvm/` (Linux: OpenJDK, Temurin, Zulu, Corretto, GraalVM, etc.), `~/.sdkman/candidates/java/` (SDKMAN), `~/.jdks/` (JetBrains), `~/.local/share/mise/installs/java/` (Mise), `~/.asdf/installs/java/` (asdf), and `~/.gradle/jdks/` (Gradle-provisioned toolchains) — and read matching `release` files; expand `~` to the user's home directory first (file tools do not expand it). For a match under `Contents/Home`, the JDK directory is `<root>/<name>/Contents/Home`. Note that file-search tools may skip symlinks, so an empty search never disproves a symlinked path read directly above.
    - If a matching JDK directory is found, export `JAVA_HOME=<matched dir>` in all Gradle and Maven commands below.
-5. **If no matching JDK `<N>` is found locally:**
-   - If this is a Gradle project declaring `jvmToolchain(N)` or `JavaLanguageVersion.of(N)`, still run Gradle with the available JVM so Gradle's own toolchain discovery/provisioning can resolve it (or report Gradle's exact toolchain error).
-   - Otherwise, report `BUILD FAILED` naming the required JDK major version `<N>` and the locations checked (never install a JDK).
+5. **Minimum only — newer JDK:** if steps 2–4 found no JDK with major version `<N>` and `<N>` is a minimum, export `JAVA_HOME=<dir>` for the JDK with the lowest major version above `<N>` among the `release` files read in step 4.
+6. **If no acceptable JDK is found locally,** report `BUILD FAILED` naming the required JDK major version `<N>` (exact, or minimum) and the locations checked (never install a JDK).
 
 ---
 
