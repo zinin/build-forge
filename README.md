@@ -248,16 +248,17 @@ settings (the background-build polling protocol relies on Claude Code ≥ 2.1.21
   `org.gradle.java.installations.paths` in `~/.gradle/gradle.properties` or the project's
   `gradle.properties`, and standard JDK install roots (`/usr/lib/jvm/`,
   `~/.sdkman/candidates/java/`, `~/.jdks/`, Mise, asdf) by reading each candidate's plain-text
-  `release` file (following symlinks). A version in project instructions is an exact
-  requirement; build-file language levels (`sourceCompatibility`, `maven.compiler.*`,
-  `java.version`) are minimums, so the build tool's or the host's JDK is used when it is new
-  enough; Gradle `jvmToolchain` requests are left to Gradle's own toolchain resolution; when
-  no version is declared at all, it runs the build on the environment's default JDK
-  (`JAVA_HOME` or `java` on `PATH`). It never installs a JDK itself; Gradle may download a
-  toolchain only when the project itself configures toolchain provisioning (for example, the
-  foojay resolver plugin). It targets Linux and macOS; on Windows, run under Git Bash or WSL,
-  where a pre-set `JAVA_HOME` and `java` on `PATH` are honored (standard Windows install
-  directories are not searched).
+  `release` file (following symlinks); Java 8 JDKs that ship none, such as Debian/Ubuntu
+  packages, are recognized by their `bin/javac` and `jre/lib/rt.jar`. A version in project
+  instructions is an exact requirement; build-file language levels (`sourceCompatibility`,
+  `maven.compiler.*`, `java.version`) are minimums, so the build tool's or the host's JDK is
+  used when it is new enough; Gradle `jvmToolchain` requests are left to Gradle's own toolchain
+  resolution; when no version is declared at all, it runs the build on the environment's
+  default JDK (`JAVA_HOME` or `java` on `PATH`). It never installs a JDK itself; Gradle may
+  download a toolchain only when the project itself configures toolchain provisioning (for
+  example, the foojay resolver plugin). It targets Linux and macOS; on Windows, run under Git
+  Bash or WSL, where a pre-set `JAVA_HOME` and `java` on `PATH` are honored (standard Windows
+  install directories are not searched).
 - **`${CLAUDE_SKILL_DIR}` fallback resolution:** Claude Code pre-expands `${CLAUDE_SKILL_DIR}`
   for bundled scripts and references. On other hosts (Antigravity, Codex, OpenCode, etc.), the
   skills resolve their directory from their `SKILL.md` path (for example, the path listed in
