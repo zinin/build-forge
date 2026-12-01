@@ -27,6 +27,7 @@ Use skill **`gradle-plugin-updater`** (`build-forge:gradle-plugin-updater`):
 Use skill **`google-maven-updater`** (`build-forge:google-maven-updater`):
 - Check Android Gradle Plugin (`com.android.tools.build:gradle`), AndroidX dependencies (`androidx.*`, Compose BOM), and Google libraries (Material, Play Services, Firebase) across `build.gradle(.kts)` of all modules, `settings.gradle(.kts)`, and every version catalog (`gradle/libs.versions.toml` plus any other `*.versions.toml`)
 - Update to latest stable versions
+- For Android Gradle Plugin, take the newest stable version that the project's Gradle wrapper (`gradle/wrapper/gradle-wrapper.properties`) and JDK support — the AGP release notes list the minimum Gradle and JDK versions for each AGP version — and never change the wrapper or the JDK in this step. List newer AGP versions that need a newer Gradle or JDK under `## Not updated (reason)` with that requirement. If you cannot establish the minimum Gradle version, stay within the current AGP major version.
 
 #### 2c. Other Libraries
 Use MCP **`sonatype-mcp`** (see [Using MCP `sonatype-mcp`](#using-mcp-sonatype-mcp) below):
