@@ -238,8 +238,8 @@ settings (the background-build polling protocol relies on Claude Code ≥ 2.1.21
   - Other hosts dispatch a general-purpose subagent with the same kind of prompt (or execute
     `skills/build/references/build-runner.md` directly when no subagent tool exists) under
     the same non-destructive behavioral contract.
-- **Cross-platform JDK discovery:** `build-runner` has no hardcoded JDK vendor or fixed version
-  table. When a JVM project declares a Java version (in `AGENTS.md` / `GEMINI.md` /
+- **Vendor-agnostic JDK discovery:** `build-runner` has no hardcoded JDK vendor or fixed
+  version table. When a JVM project declares a Java version (in `AGENTS.md` / `GEMINI.md` /
   `CLAUDE.md`, `pom.xml`, `build.gradle(.kts)`, or `gradle/libs.versions.toml`), it checks an
   explicit path from project instructions, the JDK the build tool itself would use
   (`./mvnw -v` / `./gradlew --version`, which honor a pre-set `JAVA_HOME` and Gradle's
@@ -255,7 +255,9 @@ settings (the background-build polling protocol relies on Claude Code ≥ 2.1.21
   no version is declared at all, it runs the build on the environment's default JDK
   (`JAVA_HOME` or `java` on `PATH`). It never installs a JDK itself; Gradle may download a
   toolchain only when the project itself configures toolchain provisioning (for example, the
-  foojay resolver plugin).
+  foojay resolver plugin). It targets Linux and macOS; on Windows, run under Git Bash or WSL,
+  where a pre-set `JAVA_HOME` and `java` on `PATH` are honored (standard Windows install
+  directories are not searched).
 - **`${CLAUDE_SKILL_DIR}` fallback resolution:** Claude Code pre-expands `${CLAUDE_SKILL_DIR}`
   for bundled scripts and references. On other hosts (Antigravity, Codex, OpenCode, etc.), the
   skills resolve their directory from their `SKILL.md` path (for example, the path listed in

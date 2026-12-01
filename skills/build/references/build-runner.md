@@ -193,7 +193,7 @@ A probe that fails because its tool is absent (`java` not on `PATH`, `/usr/libex
 
 ### Build Commands
 
-Prefer `./gradlew` (`gradlew.bat` on Windows) when a wrapper exists; fall back to `gradle` when the project has no wrapper. Append `--console=plain` to every Gradle invocation — stable non-interactive output for log parsing. Include `export JAVA_HOME="<RESOLVED_JAVA_HOME>" &&` when Step 2 resolved a specific `JAVA_HOME` (omit it when using the default environment JDK).
+Prefer `./gradlew` when a wrapper exists; fall back to `gradle` when the project has no wrapper. Append `--console=plain` to every Gradle invocation — stable non-interactive output for log parsing. Include `export JAVA_HOME="<RESOLVED_JAVA_HOME>" &&` when Step 2 resolved a specific `JAVA_HOME` (omit it when using the default environment JDK). On Windows, run these commands in a POSIX shell — Git Bash or WSL (Claude Code's Bash tool uses Git Bash) — where `./gradlew` and `export … &&` work; these templates do not cover native `cmd`/PowerShell syntax or `gradlew.bat`.
 
 Standard build:
 ```bash
@@ -263,7 +263,7 @@ Never add `--no-daemon`: it does not prevent lock contention and contradicts cur
 
 ### Build Commands
 
-Prefer `./mvnw` (`mvnw.cmd` on Windows) when a wrapper exists in the project root; fall back to `mvn` otherwise. Append `-B` (batch mode) to every Maven invocation — stable non-interactive output for log parsing. Include `export JAVA_HOME="<RESOLVED_JAVA_HOME>" &&` when Step 2 resolved a specific `JAVA_HOME` (omit it when using the default environment JDK).
+Prefer `./mvnw` when a wrapper exists in the project root; fall back to `mvn` otherwise. Append `-B` (batch mode) to every Maven invocation — stable non-interactive output for log parsing. Include `export JAVA_HOME="<RESOLVED_JAVA_HOME>" &&` when Step 2 resolved a specific `JAVA_HOME` (omit it when using the default environment JDK). On Windows, run them in Git Bash or WSL, as for Gradle; these templates do not cover `mvnw.cmd`.
 
 Standard build with tests:
 ```bash
