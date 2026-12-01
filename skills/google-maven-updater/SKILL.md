@@ -10,6 +10,7 @@ Fetches artifact versions from Google's Maven Repository (maven.google.com) usin
 ## When to Use
 
 - Checking/updating AndroidX dependencies (androidx.*)
+- Checking Android Gradle Plugin versions (`com.android.tools.build:gradle`)
 - Checking Compose BOM versions (sonatype-mcp doesn't index these)
 - Checking Firebase, Play Services, Material Design versions
 - Any dependency from maven.google.com
@@ -83,6 +84,7 @@ Returns both stable and pre-release versions, sorted by version number.
 
 | Dependency | Group | Artifact |
 |------------|-------|----------|
+| Android Gradle Plugin | com.android.tools.build | gradle |
 | Compose BOM | androidx.compose | compose-bom |
 | Core KTX | androidx.core | core-ktx |
 | Lifecycle | androidx.lifecycle | lifecycle-runtime-ktx |
@@ -94,7 +96,7 @@ Returns both stable and pre-release versions, sorted by version number.
 
 ## Workflow: Update Dependencies
 
-1. **Check current versions** in `build.gradle.kts`
+1. **Check current versions** in `build.gradle(.kts)` and `gradle/libs.versions.toml` (if used)
 2. **Get latest versions:**
    ```bash
    python3 "${CLAUDE_SKILL_DIR}/scripts/google_maven_helper.py" latest androidx.core core-ktx

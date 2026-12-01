@@ -14,6 +14,7 @@ Not all Gradle plugins are published on the Gradle Plugin Portal. Different plug
 | Plugin Type | Examples | Version Check Source |
 |-------------|----------|---------------------|
 | **Gradle Portal** (3rd party) | `ktlint`, `git-properties` | `gradle_plugin_helper.py` → plugins.gradle.org |
+| **Android Gradle Plugin** | `com.android.application`, `com.android.library` | `google-maven-updater` → maven.google.com (`com.android.tools.build:gradle`) |
 | **Kotlin plugins** | `kotlin("jvm")`, `kotlin("kapt")` | MCP `sonatype-mcp` → Maven Central |
 | **Built-in Gradle** | `jacoco` (toolVersion) | MCP `sonatype-mcp` → Maven Central |
 | **Spring plugins** | `org.springframework.boot` | `gradle_plugin_helper.py` → plugins.gradle.org |
@@ -36,7 +37,7 @@ For plugins not in Gradle Portal (Kotlin, JaCoCo), invoke `sonatype-mcp` using y
 | **Antigravity (`agy` CLI & App)** | Check `# sonatype-mcp` in `<mcp_servers>`. For Lazy tools (default), read `<appDataDir>/mcp/sonatype-mcp/<tool>.json` and call `call_mcp_tool(ServerName: "sonatype-mcp", ToolName: "<tool>", Arguments: ...)`; call directly if listed under `Eager:`. |
 | **Codex** | `mcp__sonatype_mcp__<tool>` |
 | **Grok** | `sonatype-mcp__<tool>` via `use_tool` (check availability with `search_tool`) |
-| **Other harnesses** | Invoke `getLatestComponentVersion` / `getRecommendedComponentVersions` on the `sonatype-mcp` MCP server through the host's MCP mechanism |
+| **Other harnesses** | Invoke `getLatestComponentVersion` / `getRecommendedComponentVersions` on the `sonatype-mcp` MCP server (or whichever registered MCP server exposes those tools) through the host's MCP mechanism |
 
 Use this algorithm:
 
@@ -127,17 +128,18 @@ Example:
 python3 "${CLAUDE_SKILL_DIR}/scripts/gradle_plugin_helper.py" find-files .
 ```
 
-Returns paths to all `build.gradle` and `build.gradle.kts` files, excluding common directories like `.git`, `.gradle`, and `build`.
+Returns paths to all `build.gradle`, `build.gradle.kts`, `settings.gradle`, `settings.gradle.kts`, and `*.versions.toml` (e.g., `gradle/libs.versions.toml`) files, excluding common directories like `.git`, `.gradle`, `build`, and `node_modules`.
 
 ### 4. Updating Plugin Versions
 
-To update a plugin version in a Gradle build file:
+To update a plugin version in a Gradle build file or version catalog:
 
-1. Use `versions` command to get the latest version
-2. Read and edit the build file
+1. Use `versions` command to get the latest version (or `google-maven-updater` for Android Gradle Plugin `com.android.tools.build:gradle`, or `sonatype-mcp` for Kotlin/JaCoCo)
+2. Read and edit the build file or version catalog (`gradle/libs.versions.toml`)
 3. Look for patterns like:
     - `id 'plugin.id' version '1.0.0'` (Groovy DSL)
     - `id("plugin.id") version "1.0.0"` (Kotlin DSL)
+    - `my-plugin = { id = "plugin.id", version.ref = "myPlugin" }` or `version = "1.0.0"` (Gradle Version Catalog `gradle/libs.versions.toml`)
     - `classpath "group:artifact:1.0.0"` (legacy format)
 
 **Groovy DSL Update Example:**
@@ -223,7 +225,7 @@ Use descriptive search terms:
 
 - The script requires network access to plugins.gradle.org
 - Returns JSON output for easy parsing
-- Handles both `build.gradle` (Groovy) and `build.gradle.kts` (Kotlin) files
+- Handles `build.gradle` (Groovy), `build.gradle.kts` (Kotlin), `settings.gradle(.kts)`, and Gradle Version Catalog (`gradle/libs.versions.toml` / `*.versions.toml`) files
 - Skips common directories (`.git`, `.gradle`, `build`, `node_modules`)
 - Plugin IDs are case-sensitive
 - Always verify updates work by running the `build` skill (`/build-forge:build`, `$build-forge:build`, or skill `build` depending on your host) after changes

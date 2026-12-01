@@ -194,13 +194,13 @@ def get_plugin_versions(plugin_id):
 
 def find_gradle_files(start_path='.'):
     """
-    Find all build.gradle and build.gradle.kts files in the directory tree
+    Find Gradle build files, settings files, and version catalogs in the directory tree
 
     Args:
         start_path: Starting directory for search (default: current directory)
 
     Returns:
-        List of paths to Gradle build files
+        List of paths to Gradle build, settings, and version-catalog files
     """
     import os
     gradle_files = []
@@ -210,7 +210,10 @@ def find_gradle_files(start_path='.'):
         dirs[:] = [d for d in dirs if d not in ['.git', '.gradle', 'build', 'node_modules']]
 
         for file in files:
-            if file in ['build.gradle', 'build.gradle.kts']:
+            if (
+                file in ('build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts')
+                or file.endswith('.versions.toml')
+            ):
                 gradle_files.append(os.path.join(root, file))
 
     return gradle_files

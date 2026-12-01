@@ -10,8 +10,11 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 EXPECTED_BUILD_RUNNER_TOOLS = [
     "Bash(./gradlew:*)",
+    "Bash(gradle:*)",
+    "Bash(./mvnw:*)",
     "Bash(mvn:*)",
     "Bash(java:*)",
+    "Bash(/usr/libexec/java_home:*)",
     "Bash(npm:*)",
     "Bash(npx:*)",
     "Bash(yarn:*)",
@@ -19,13 +22,21 @@ EXPECTED_BUILD_RUNNER_TOOLS = [
     "Bash(bun:*)",
     "Bash(bunx:*)",
     "Bash(node:*)",
+    "Bash(tsc:*)",
+    "Bash(vue-tsc:*)",
+    "Bash(eslint:*)",
+    "Bash(prettier:*)",
     "Bash(go:*)",
     "Bash(golangci-lint:*)",
     "Bash(make:*)",
+    "Bash(cargo:*)",
+    "Bash(rustc:*)",
     "Bash(python:*)",
     "Bash(python3:*)",
     "Bash(pytest:*)",
     "Bash(ruff:*)",
+    "Bash(flake8:*)",
+    "Bash(pylint:*)",
     "Bash(mypy:*)",
     "Bash(pyright:*)",
     "Bash(pip:*)",
@@ -212,7 +223,7 @@ class TestPluginStructure(unittest.TestCase):
 
         raw_tools = metadata.get("tools", "")
         parsed_tools = [entry.strip() for entry in raw_tools.split(",") if entry.strip()]
-        self.assertEqual(len(parsed_tools), 32)
+        self.assertEqual(len(parsed_tools), len(EXPECTED_BUILD_RUNNER_TOOLS))
         self.assertEqual(parsed_tools, EXPECTED_BUILD_RUNNER_TOOLS)
 
         self.assertEqual(
@@ -262,14 +273,23 @@ class TestPluginStructure(unittest.TestCase):
         for filename in ("AGENTS.md", "GEMINI.md", "CLAUDE.md"):
             self.assertIn(filename, text)
 
-        # Defensive Zulu JDK check
-        self.assertIn("/usr/lib/jvm/zulu", text)
-        self.assertIn("/usr/lib/jvm/zulu<VERSION>/bin/java", text)
-        self.assertIn("/usr/lib/jvm/zulu<VERSION>/release", text)
-        self.assertIn("unlisted shell commands", text)
-        self.assertIn("java -version", text)
-        self.assertIn("-XshowSettings:properties", text)
-        self.assertIn("JAVA_HOME", text)
+        # Generic JDK discovery (no vendor-specific Zulu or hardcoded Vue path)
+        self.assertNotIn("/usr/lib/jvm/zulu", text)
+        self.assertNotIn("ui/tsconfig.json", text)
+        for jdk_marker in (
+            "/usr/libexec/java_home",
+            "/usr/lib/jvm/",
+            ".sdkman/candidates/java",
+            "org.gradle.java.installations.paths",
+            "jvmToolchain",
+            "unlisted shell commands",
+            "java -version",
+            "-XshowSettings:properties",
+            "JAVA_HOME",
+            "./mvnw",
+            "`gradle`",
+        ):
+            self.assertIn(jdk_marker, text)
 
         # Non-destructive contract
         self.assertIn("Non-Destructive Contract", text)
@@ -509,6 +529,8 @@ class TestPluginStructure(unittest.TestCase):
             "/build-forge:build",
             "$build-forge:build",
             "sonatype-mcp not connected",
+            "libs.versions.toml",
+            "com.android.tools.build",
         ):
             self.assertIn(marker, text, "Missing %r in %s" % (marker, skill_file))
         self.assertIsNotNone(
@@ -519,6 +541,19 @@ class TestPluginStructure(unittest.TestCase):
             re.search(r"(?<!build-forge:)google-maven-updater", text),
             "Missing bare google-maven-updater reference in %s" % skill_file,
         )
+
+    def test_updater_skills_cover_version_catalogs_and_agp(self):
+        gradle_skill = (REPO_ROOT / "skills" / "gradle-plugin-updater" / "SKILL.md").read_text(
+            encoding="utf-8"
+        )
+        maven_skill = (REPO_ROOT / "skills" / "google-maven-updater" / "SKILL.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("libs.versions.toml", gradle_skill)
+        self.assertIn("com.android.tools.build", gradle_skill)
+        self.assertIn("google-maven-updater", gradle_skill)
+        self.assertIn("libs.versions.toml", maven_skill)
+        self.assertIn("com.android.tools.build", maven_skill)
 
     def test_docs_reflect_cross_agent_support(self):
         readme_path = REPO_ROOT / "README.md"
@@ -571,6 +606,17 @@ class TestPluginStructure(unittest.TestCase):
                 "Missing %s in direct BypassSandbox bullet of README.md" % (tool,),
             )
         self.assertIn("build-runner", direct_bullet)
+        self.assertNotIn(
+            "/usr/lib/jvm/zulu",
+            readme,
+            "README.md should not assume Ubuntu Azul Zulu JDK paths",
+        )
+        self.assertNotIn(
+            "32-entry",
+            readme,
+            "README.md allowlist count must stay accurate after tool expansion",
+        )
+        self.assertIn("libs.versions.toml", readme)
 
         changelog = changelog_path.read_text(encoding="utf-8")
         headings = re.findall(r"^##\s+.+$", changelog, re.MULTILINE)

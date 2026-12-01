@@ -82,12 +82,12 @@ The runner will auto-detect the project stack. If you know the stack from contex
 
 **User reports a stuck/hung Gradle build** — run the Daemon Recovery Procedure directly; it does not require a prior agent report.
 
-**Ktlint errors** (gradle-android, gradle-kotlin) —
-1. Dispatch new build-runner agent with `./gradlew ktlintFormat`
+**Ktlint / Spotless format errors** (Gradle, when configured) —
+1. Dispatch new build-runner agent with `./gradlew ktlintFormat` or `./gradlew spotlessApply` (whichever plugin is configured in the project)
 2. If fixed — dispatch build-runner agent again to retry build
 3. If not fixed — show remaining errors
 
-**Checkstyle/style errors** (gradle-java) —
+**Checkstyle / Detekt style errors** (Gradle) —
 1. Show style violations
 2. Do not attempt to auto-fix
 
@@ -112,7 +112,7 @@ The runner will auto-detect the project stack. If you know the stack from contex
 
 ## Daemon Recovery Procedure
 
-Run in the MAIN session — the build-runner agent must never kill daemons. The commands below (`./gradlew --stop`, `jps`, `ps`, `kill`, `jstack`, and cooldown waits) are recovery commands, not build/test/lint commands: the "always delegate to build-runner" rule does NOT apply to them — run them directly, never dispatch them to build-runner. Use when an INFRASTRUCTURE FAILURE report says the lock owner is alive (or reports an orphaned background build), or when the user reports a stuck build.
+Run in the MAIN session on Unix-like hosts — the build-runner agent must never kill daemons. The commands below (`./gradlew --stop`, `jps`, `ps`, `kill`, `jstack`, and cooldown waits) are recovery commands, not build/test/lint commands: the "always delegate to build-runner" rule does NOT apply to them — run them directly, never dispatch them to build-runner. Use when an INFRASTRUCTURE FAILURE report says the lock owner is alive (or reports an orphaned background build), or when the user reports a stuck build.
 
 **Harness notes:**
 - **Antigravity (`agy` CLI & App):** When terminal sandboxing is active (`BypassSandbox` is exposed), run `jps`, `./gradlew --stop`, `ps`, `kill`, and `jstack` with `BypassSandbox: true` (keeping `toolSummary` identical if retrying after a sandbox block) so host daemons outside the sandbox are visible and signalable. For the 15 s and 20 s cooldown pauses in steps 4–5, use `schedule` (one-shot timers with `DurationSeconds: 15`, `Prompt: "Continue the Daemon Recovery Procedure: check whether the owner PID survived"` and `DurationSeconds: 20`, `Prompt: "Continue the Daemon Recovery Procedure at step 6 (dispatch one retry)"`) instead of standalone shell `sleep`, and end your turn to wait for the timer wakeup.
@@ -127,7 +127,7 @@ Run in the MAIN session — the build-runner agent must never kill daemons. The 
 6. Dispatch ONE retry via Step 1's harness dispatch. The retry will be slow (cold Gradle and Kotlin daemons) — slow is not hung. If it fails with ANOTHER live lock owner: repeat the identity check from step 3 for the new PID once, then stop — report to the user instead of looping. If it hangs again: find the daemon PID via `jps` and capture `jstack <pid> | head -200`, then report to the user.
 
 ## Limitations
-- Maximum 4 build runs total per skill invocation: up to 3 attempts on build/code errors plus at most 1 retry after an INFRASTRUCTURE FAILURE. Auto-fix commands (`ktlintFormat`, `ruff check --fix .`) do not count as build runs.
+- Maximum 4 build runs total per skill invocation: up to 3 attempts on build/code errors plus at most 1 retry after an INFRASTRUCTURE FAILURE. Auto-fix commands (`ktlintFormat`, `spotlessApply`, `ruff check --fix .`) do not count as build runs.
 - Dispatch is strictly sequential — one build-runner at a time. This protects against self-duplication only: other agent sessions, IDEs and terminals still share `~/.gradle`.
 - Never dispatch long-running/watch commands (`bootRun`, `--continuous`, dev servers) to build-runner — they never finish and break the wait protocol.
 - No dispatch timeout: if build-runner itself hangs (harness/model error), the skill cannot detect it — known limitation. In Antigravity, tier 3 bounds the wait with a `schedule` timer on the subagent id.

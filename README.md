@@ -18,8 +18,8 @@ Included skills and runner:
 - **`/build-forge:build`** — run build/test/lint for JVM (Gradle, Maven), Node.js, Go, or Python projects in a clean-context build runner (typed `build-forge:build-runner` in Claude Code, `flash` subagent via `invoke_subagent` in Antigravity, or a general-purpose subagent / direct fallback using `skills/build/references/build-runner.md`)
 - **`/build-forge:deps-update`** — update project dependencies: Gradle plugins, AndroidX/Google artifacts, and other libraries via `sonatype-mcp`, then verify via the `build` skill
 - **`build-runner` protocol & agent** — build verification engineer (`skills/build/references/build-runner.md`, plus Claude Code's typed `build-forge:build-runner` in `claude-agents/build-runner.md`): detects the project stack, resolves the JDK, runs builds under a non-destructive contract, and reports errors concisely
-- **`/build-forge:gradle-plugin-updater`** — search plugins and check latest versions on `plugins.gradle.org` (bundled helper script) plus Kotlin/JaCoCo versions via `sonatype-mcp`
-- **`/build-forge:google-maven-updater`** — check AndroidX / Firebase / Play Services / Compose BOM versions on `maven.google.com` (bundled helper script)
+- **`/build-forge:gradle-plugin-updater`** — search plugins and check latest versions on `plugins.gradle.org` (bundled helper script, scanning `build.gradle(.kts)`, `settings.gradle(.kts)`, and `gradle/libs.versions.toml` version catalogs) plus Kotlin/JaCoCo versions via `sonatype-mcp` and Android Gradle Plugin via `google-maven-updater`
+- **`/build-forge:google-maven-updater`** — check Android Gradle Plugin, AndroidX, Firebase, Play Services, and Compose BOM versions on `maven.google.com` (bundled helper script)
 
 ## Install
 
@@ -200,7 +200,7 @@ settings (the background-build polling protocol relies on Claude Code ≥ 2.1.21
 
   ```
   org.gradle.java.installations.auto-detect=false
-  org.gradle.java.installations.paths=/usr/lib/jvm/zulu17,/usr/lib/jvm/zulu21,/usr/lib/jvm/zulu25
+  org.gradle.java.installations.paths=/path/to/jdk17,/path/to/jdk21
   ```
 
   Gradle probes every installed JDK with no timeout; one broken JDK can hang builds forever.
@@ -223,9 +223,12 @@ settings (the background-build polling protocol relies on Claude Code ≥ 2.1.21
 
 - **Build runner model & layout:**
   - In Claude Code, `.claude-plugin/plugin.json` registers `./claude-agents/build-runner.md`
-    (`build-forge:build-runner`) on `model: haiku` with a 32-entry build/read-only `tools:`
-    allowlist. Change `model:` in a fork (or use `claude --plugin-dir`) if you prefer another
-    model — editing the installed marketplace cache does not persist across updates.
+    (`build-forge:build-runner`) on `model: haiku` with a 43-entry build/read-only `tools:`
+    allowlist (including `./gradlew`, `gradle`, `./mvnw`, `mvn`, `cargo`, `tsc`, `vue-tsc`,
+    `eslint`, `prettier`, `flake8`, `pylint`, `/usr/libexec/java_home`, and standard
+    Node/Go/Python/JVM tools). Change `model:` in a fork (or use `claude --plugin-dir`) if
+    you prefer another model — editing the installed marketplace cache does not persist across
+    updates.
   - In Antigravity, `skills/build/SKILL.md` dispatches `invoke_subagent(TypeName: "self", Model: "flash", Role: "Build Runner", ...)`
     with a prompt that gives the runner the absolute path of `skills/build/references/build-runner.md`
     to read in full and carries the protocol's Non-Destructive Contract verbatim (the full
@@ -235,16 +238,17 @@ settings (the background-build polling protocol relies on Claude Code ≥ 2.1.21
   - Other hosts dispatch a general-purpose subagent with the same kind of prompt (or execute
     `skills/build/references/build-runner.md` directly when no subagent tool exists) under
     the same non-destructive behavioral contract.
-- **Defensive Zulu JDK lookup:** `build-runner` prefers `/usr/lib/jvm/zulu17|zulu21|zulu25`
-  (Ubuntu + Azul Zulu layout), checking by reading `/usr/lib/jvm/zulu<VERSION>/release`
-  (which follows symlinks) instead of relying on a file search before exporting
-  `JAVA_HOME`. If the Zulu path is absent, it checks the `java` on `PATH`
-  (`java -XshowSettings:properties -version`) and, when its major version matches,
-  exports that JDK's `java.home` as `JAVA_HOME` so Gradle and Maven run on the JDK
-  it checked;
-  otherwise it reports `BUILD FAILED` naming the required JDK version (never installs a JDK).
-  On another multi-JDK layout, create symlinks (e.g. `/usr/lib/jvm/zulu17 -> /path/to/your/jdk17`)
-  or adjust `skills/build/references/build-runner.md` and `claude-agents/build-runner.md` in a fork.
+- **Cross-platform JDK discovery:** `build-runner` has no hardcoded JDK vendor or fixed version
+  table. When a JVM project declares a required major version (in `AGENTS.md` / `GEMINI.md` /
+  `CLAUDE.md`, `pom.xml`, `build.gradle(.kts)`, or `gradle/libs.versions.toml`), it checks an
+  explicit path from project instructions, the current `java` on `PATH`
+  (`java -XshowSettings:properties -version`), macOS `/usr/libexec/java_home -v <N>`,
+  `org.gradle.java.installations.paths` in `~/.gradle/gradle.properties`, and standard JDK
+  install roots (`/usr/lib/jvm/`, `~/.sdkman/candidates/java/`, `~/.jdks/`, Mise, asdf) by
+  reading each candidate's plain-text `release` file (following symlinks). When no matching
+  local path is found for a Gradle project declaring `jvmToolchain`, it lets Gradle resolve
+  the toolchain itself; when no version is declared at all, it uses the host's default JDK.
+  It never installs a JDK.
 - **`${CLAUDE_SKILL_DIR}` fallback resolution:** Claude Code pre-expands `${CLAUDE_SKILL_DIR}`
   for bundled scripts and references. On other hosts (Antigravity, Codex, OpenCode, etc.), the
   skills resolve their directory from their `SKILL.md` path (for example, the path listed in

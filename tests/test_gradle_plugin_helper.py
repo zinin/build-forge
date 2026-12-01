@@ -186,6 +186,39 @@ class TestGradlePluginHelper(unittest.TestCase):
         )
         self.assertEqual(rel_found, ["app/build.gradle", "build.gradle.kts"])
 
+    def test_find_gradle_files_includes_settings_and_version_catalogs(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            (root / "build.gradle.kts").write_text("", encoding="utf-8")
+            (root / "settings.gradle.kts").write_text("", encoding="utf-8")
+            (root / "gradle").mkdir()
+            (root / "gradle" / "libs.versions.toml").write_text("", encoding="utf-8")
+            (root / "gradle" / "test.versions.toml").write_text("", encoding="utf-8")
+            (root / "gradle" / "wrapper.properties").write_text("", encoding="utf-8")
+            (root / "sub").mkdir()
+            (root / "sub" / "settings.gradle").write_text("", encoding="utf-8")
+
+            ignored_dir = root / "build" / "gradle"
+            ignored_dir.mkdir(parents=True)
+            (ignored_dir / "libs.versions.toml").write_text("", encoding="utf-8")
+            (root / "build" / "settings.gradle.kts").write_text("", encoding="utf-8")
+
+            found = self.helper.find_gradle_files(tmpdir)
+
+        rel_found = sorted(
+            pathlib.Path(p).relative_to(tmpdir).as_posix() for p in found
+        )
+        self.assertEqual(
+            rel_found,
+            [
+                "build.gradle.kts",
+                "gradle/libs.versions.toml",
+                "gradle/test.versions.toml",
+                "settings.gradle.kts",
+                "sub/settings.gradle",
+            ],
+        )
+
     def test_cli_exits_nonzero_on_failure_and_zero_on_success(self):
         with self.subTest("versions URLError"):
             stdout = io.StringIO()

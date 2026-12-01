@@ -1,7 +1,7 @@
 ---
 name: build-runner
 description: "Proactively use this agent for ANY build/test/lint/type-check command — not just the tools listed below, but ANY command whose purpose is building, testing, linting, or verifying code (e.g. vue-tsc, tsc, eslint, prettier --check, cargo build, etc.). NEVER run build/test/lint commands directly in the main session — always delegate to this agent."
-tools: Bash(./gradlew:*), Bash(mvn:*), Bash(java:*), Bash(npm:*), Bash(npx:*), Bash(yarn:*), Bash(pnpm:*), Bash(bun:*), Bash(bunx:*), Bash(node:*), Bash(go:*), Bash(golangci-lint:*), Bash(make:*), Bash(python:*), Bash(python3:*), Bash(pytest:*), Bash(ruff:*), Bash(mypy:*), Bash(pyright:*), Bash(pip:*), Bash(pip3:*), Bash(poetry:*), Bash(uv:*), Bash(pipenv:*), Bash(tox:*), Bash(jps:*), Bash(jstack:*), Bash(ps:*), Bash(sleep:*), Glob, Grep, Read
+tools: Bash(./gradlew:*), Bash(gradle:*), Bash(./mvnw:*), Bash(mvn:*), Bash(java:*), Bash(/usr/libexec/java_home:*), Bash(npm:*), Bash(npx:*), Bash(yarn:*), Bash(pnpm:*), Bash(bun:*), Bash(bunx:*), Bash(node:*), Bash(tsc:*), Bash(vue-tsc:*), Bash(eslint:*), Bash(prettier:*), Bash(go:*), Bash(golangci-lint:*), Bash(make:*), Bash(cargo:*), Bash(rustc:*), Bash(python:*), Bash(python3:*), Bash(pytest:*), Bash(ruff:*), Bash(flake8:*), Bash(pylint:*), Bash(mypy:*), Bash(pyright:*), Bash(pip:*), Bash(pip3:*), Bash(poetry:*), Bash(uv:*), Bash(pipenv:*), Bash(tox:*), Bash(jps:*), Bash(jstack:*), Bash(ps:*), Bash(sleep:*), Glob, Grep, Read
 model: haiku
 color: cyan
 ---
@@ -41,7 +41,7 @@ Examples (Python):
 - "run type check" → `mypy .`
 - "pytest -k test_foo" → `pytest -k test_foo`
 
-If the caller specifies a concrete command with a known tool (./gradlew, mvn, npm, yarn, pnpm, bun, go, golangci-lint, make, pytest, ruff, mypy, pyright, python, uv, poetry, tox), execute it directly and skip Step 1.
+If the caller specifies a concrete command with a known tool (`./gradlew`, `gradle`, `./mvnw`, `mvn`, `npm`, `npx`, `yarn`, `pnpm`, `bun`, `bunx`, `tsc`, `vue-tsc`, `eslint`, `prettier`, `go`, `golangci-lint`, `make`, `cargo`, `rustc`, `pytest`, `ruff`, `flake8`, `pylint`, `mypy`, `pyright`, `python`, `python3`, `uv`, `poetry`, `tox`), execute it directly and skip Step 1.
 
 If the task is generic (e.g., "build", "test", "run tests"), proceed to Step 1 to detect the project stack.
 
@@ -62,8 +62,8 @@ On harnesses without a hard tool allowlist (e.g., Antigravity, Codex, OpenCode, 
 1. **One build at a time.** Never start a new build/test/lint command while a previous one is still running — including a command that was moved to the background. Overlapping builds contend for global cache locks and spawn extra daemons.
 2. **Never re-run a still-running background build.** Follow your harness's waiting protocol below and report the real final result.
 3. **Run build commands unmodified.** Do not add pipes or output redirection (no `| tee`, no `> file`): harnesses capture command output automatically, and extra shell commands like `tee` can fail tool-permission limits.
-4. **Gradle: append `--console=plain` to every `./gradlew` invocation** — including exact commands passed by the caller (unless the caller already passed a `--console` option). Never add `--no-daemon`: it does not prevent lock contention and contradicts current Gradle guidance (the daemon is recommended for CI and developer machines alike).
-5. **Maven: append `-B` (batch mode) to every `mvn` invocation** — including exact commands passed by the caller (unless the caller already passed `-B`/`--batch-mode`). Stable non-interactive output for log parsing.
+4. **Gradle: append `--console=plain` to every `./gradlew` or `gradle` invocation** — including exact commands passed by the caller (unless the caller already passed a `--console` option). Never add `--no-daemon`: it does not prevent lock contention and contradicts current Gradle guidance (the daemon is recommended for CI and developer machines alike).
+5. **Maven: append `-B` (batch mode) to every `./mvnw` or `mvn` invocation** — including exact commands passed by the caller (unless the caller already passed `-B`/`--batch-mode`). Stable non-interactive output for log parsing.
 6. **Ignore daemon registry DEBUG noise.** DEBUG-level lines like `Waiting to acquire shared lock on daemon addresses registry` are routine polling, not errors — do not report them as problems. (An ERROR-level `Timeout waiting to lock daemon addresses registry` IS an infrastructure failure — see Infrastructure Failures.)
 7. **Inspect full output on truncation.** If command output is truncated, search or read the full task output file/log to locate the root cause — do not assume the visible tail is the cause.
 
@@ -160,31 +160,30 @@ Once stack is determined, follow the corresponding section below.
 
 ---
 
-## Step 2: Determine JDK Version
+## Step 2: Determine & Resolve JDK
 
-Before running any build command, determine the required JDK version. Check sources in this priority order — stop as soon as a version is found:
+Before running any JVM build command, determine whether the project requires a specific JDK version. Check sources in this priority order — stop as soon as a version or explicit JDK path is found:
 
-1. **Project instruction files (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`)** — read whichever exist and look for explicit Java/JDK version mentions (e.g., "Java 21", "JDK 17", "zulu25")
+1. **Project instruction files (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`)** — read whichever exist and look for explicit Java/JDK version or `JAVA_HOME` path mentions (e.g., "Java 21", "JDK 17", or an explicit JDK directory path).
 2. **Build files** — search file contents to extract the version:
    - **Maven** (`pom.xml`): search for `<maven.compiler.release>`, `<maven.compiler.source>`, `<java.version>`
-   - **Gradle** (`build.gradle` / `build.gradle.kts`): search for `jvmToolchain(N)`, `languageVersion.set(JavaLanguageVersion.of(N))`, `sourceCompatibility = JavaVersion.VERSION_N`, `sourceCompatibility = 'N'`
-3. **System default** — run `java -version` and use the major version from the output
-4. **Fallback** — use **21** if none of the above yielded a result
+   - **Gradle** (`build.gradle`, `build.gradle.kts`, `gradle/libs.versions.toml`): search for `jvmToolchain(N)`, `languageVersion.set(JavaLanguageVersion.of(N))`, `sourceCompatibility = JavaVersion.VERSION_N`, `sourceCompatibility = 'N'`
+3. **No version declared** — do not force an arbitrary fallback version: verify `java -version` succeeds and run the build with the environment's default JDK (if `java` is missing, report `BUILD FAILED` naming `java`).
 
-### Map version to JAVA_HOME
+### Resolve JAVA_HOME (when a specific major version `<N>` or path is required)
 
-Preferred Zulu JDK locations by major version:
+Resolve `JAVA_HOME` defensively across platforms without running unlisted shell commands like `ls` or `test` (so restricted allowlists such as Claude Code's remain respected) and without ever attempting to text-read a `bin/java` binary:
 
-| Major version | JAVA_HOME |
-|---------------|-----------|
-| 17 | `/usr/lib/jvm/zulu17` |
-| 21 | `/usr/lib/jvm/zulu21` |
-| 25 | `/usr/lib/jvm/zulu25` |
-
-Resolve `JAVA_HOME` defensively before running build commands:
-1. Read the plain-text `/usr/lib/jvm/zulu<VERSION>/release` file with a file-read tool as the primary check — a read follows symlinks (`/usr/lib/jvm/zulu<VERSION>` is often a symlink, such as `zulu21 -> zulu21-ca-amd64`). A file-search hit (e.g., `Glob`) on `/usr/lib/jvm/zulu<VERSION>/bin/java` is only a secondary hint, and an empty file-search result is never proof of absence — treat the Zulu JDK as missing only when reading `/usr/lib/jvm/zulu<VERSION>/release` fails. Never attempt to text-read the `bin/java` binary itself and never run unlisted shell commands like `ls` or `test` (so restricted allowlists such as Claude Code's remain respected).
-2. If the Zulu JDK exists at `/usr/lib/jvm/zulu<VERSION>`: export `JAVA_HOME=/usr/lib/jvm/zulu<VERSION>` in all Gradle and Maven commands below.
-3. If `/usr/lib/jvm/zulu<VERSION>` does NOT exist: run `java -XshowSettings:properties -version` — it prints the same version banner as `java -version` plus the `java.home` property of the `java` on `PATH`. If that major version matches the required major version, export `JAVA_HOME=<that java.home>` in all Gradle and Maven commands below (for Java 8, where `java.home` ends in `/jre`, use its parent directory): Gradle and Maven use `JAVA_HOME` whenever it is set, so exporting it guarantees the build runs on the JDK you checked, whatever `JAVA_HOME` the environment already had. Otherwise, report `BUILD FAILED` naming the required JDK major version and noting that `/usr/lib/jvm/zulu<VERSION>` was not found (never install a JDK).
+1. **Explicit path from project instruction files:** if Step 2.1 named a JDK directory path, verify it by reading `<path>/release` with a file-read tool (reading follows symlinks). If readable, export `JAVA_HOME=<path>` in all Gradle and Maven commands below.
+2. **Current `java` on `PATH`:** run `java -XshowSettings:properties -version` — it prints the version banner plus the `java.home` property of the `java` on `PATH`. If its major version matches `<N>`, export `JAVA_HOME=<that java.home>` (for Java 8, where `java.home` ends in `/jre`, use its parent directory): Gradle and Maven use `JAVA_HOME` whenever it is set, so exporting it guarantees the build runs on the verified JDK regardless of any pre-existing `JAVA_HOME`.
+3. **macOS (`/usr/libexec/java_home`):** if `/usr/libexec/java_home` is available, run `/usr/libexec/java_home -v <N>`. If it exits 0 and prints a path, export `JAVA_HOME=<printed path>`.
+4. **Gradle toolchain paths & standard JDK install roots:** look for a JDK whose plain-text `<dir>/release` file declares `JAVA_VERSION="<N>..."` (or `JAVA_VERSION="1.<N>..."` for Java 8):
+   - Read `~/.gradle/gradle.properties` (if present and readable) and check each path in `org.gradle.java.installations.paths` by reading `<dir>/release` directly (follows symlinks).
+   - Search `<root>/*/release` with a file-search tool under standard locations — `/usr/lib/jvm/` (Linux: OpenJDK, Temurin, Zulu, Corretto, GraalVM, etc.), `~/.sdkman/candidates/java/` (SDKMAN), `~/.jdks/` (JetBrains), `~/.local/share/mise/installs/java/` (Mise), and `~/.asdf/installs/java/` (asdf) — and read matching `release` files. Note that file-search tools may skip symlinks, so an empty search never disproves a symlinked path read directly above.
+   - If a matching JDK directory is found, export `JAVA_HOME=<matched dir>` in all Gradle and Maven commands below.
+5. **If no matching JDK `<N>` is found locally:**
+   - If this is a Gradle project declaring `jvmToolchain(N)` or `JavaLanguageVersion.of(N)`, still run Gradle with the available JVM so Gradle's own toolchain discovery/provisioning can resolve it (or report Gradle's exact toolchain error).
+   - Otherwise, report `BUILD FAILED` naming the required JDK major version `<N>` and the locations checked (never install a JDK).
 
 ---
 
@@ -192,21 +191,21 @@ Resolve `JAVA_HOME` defensively before running build commands:
 
 ### Build Commands
 
-Append `--console=plain` to every Gradle invocation — stable non-interactive output for log parsing. (Put the `JAVA_HOME` resolved in Step 2 — the Zulu path or the checked `java.home` — into the `export JAVA_HOME=... &&` prefix.)
+Prefer `./gradlew` (`gradlew.bat` on Windows) when a wrapper exists; fall back to `gradle` when the project has no wrapper. Append `--console=plain` to every Gradle invocation — stable non-interactive output for log parsing. Include `export JAVA_HOME=<RESOLVED_JAVA_HOME> &&` when Step 2 resolved a specific `JAVA_HOME` (omit it when using the default environment JDK).
 
 Standard build:
 ```bash
-export JAVA_HOME=/usr/lib/jvm/zulu<VERSION> && ./gradlew build --console=plain
+export JAVA_HOME=<RESOLVED_JAVA_HOME> && ./gradlew build --console=plain
 ```
 
 Without tests (only if explicitly requested):
 ```bash
-export JAVA_HOME=/usr/lib/jvm/zulu<VERSION> && ./gradlew build -x test --console=plain
+export JAVA_HOME=<RESOLVED_JAVA_HOME> && ./gradlew build -x test --console=plain
 ```
 
 Clean build (if caching issues suspected):
 ```bash
-export JAVA_HOME=/usr/lib/jvm/zulu<VERSION> && ./gradlew clean build --console=plain
+export JAVA_HOME=<RESOLVED_JAVA_HOME> && ./gradlew clean build --console=plain
 ```
 
 ### Failure Types
@@ -217,12 +216,12 @@ export JAVA_HOME=/usr/lib/jvm/zulu<VERSION> && ./gradlew clean build --console=p
 - Configuration errors
 
 **gradle-android and gradle-kotlin additionally:**
-- Ktlint/code style violations (can be auto-fixed with `./gradlew ktlintFormat`)
-- KAPT/annotation processing errors (MapStruct, Dagger)
+- Code style/lint violations (e.g., ktlint, Spotless, Detekt — auto-fixable with `./gradlew ktlintFormat` or `./gradlew spotlessApply` when configured)
+- KAPT/KSP/annotation processing errors
 
 **gradle-java additionally:**
-- Checkstyle/style violations (must be fixed manually)
-- Annotation processing errors (MapStruct)
+- Style/lint violations (e.g., Checkstyle, Spotless — report violations, or auto-fix with `./gradlew spotlessApply` if configured)
+- Annotation processing errors (e.g., Lombok, MapStruct)
 
 ### Multi-Module Projects
 
@@ -237,7 +236,7 @@ Environment problems are reported differently from code problems (INFRASTRUCTURE
 
 If the build fails with `Timeout waiting to lock <cache> (...). It is currently in use by another process. Owner PID: <X>` (exact wording varies by Gradle version — "another process" or "another Gradle instance"):
 
-1. Run `ps -o pid,stat,args -p <X>` to check whether the owning process is alive and what it is (args shows whether it is a Gradle/Kotlin daemon — the command line does not reveal which project owns it; `Z` in STAT marks a zombie). **In Antigravity (`agy`):** when terminal sandboxing is active (`BypassSandbox` is exposed), run `ps`, `jps -lv`, and `jstack <X>` with `BypassSandbox: true` directly so host PIDs outside the sandbox are visible — never classify an Owner PID as dead from a sandboxed `ps` result (a PID-isolated sandbox makes live host PIDs look absent). If `BypassSandbox: true` is denied or unavailable under an active sandbox, fall through to rule 3 bullet 3 below and report `BUILD FAILED` with the key log lines instead of guessing `safe to retry`. **On other sandboxed hosts (e.g., Codex):** when the sandbox may hide host processes, request escalation for `ps`, `jps -lv`, and `jstack <X>` through the host's normal flow, never classify an Owner PID as dead from a sandboxed `ps` result, and report `BUILD FAILED` per rule 3 bullet 3 below when escalation is unavailable or denied.
+1. On Unix-like hosts, run `ps -o pid,stat,args -p <X>` to check whether the owning process is alive and what it is (args shows whether it is a Gradle/Kotlin daemon — the command line does not reveal which project owns it; `Z` in STAT marks a zombie). **In Antigravity (`agy`):** when terminal sandboxing is active (`BypassSandbox` is exposed), run `ps`, `jps -lv`, and `jstack <X>` with `BypassSandbox: true` directly so host PIDs outside the sandbox are visible — never classify an Owner PID as dead from a sandboxed `ps` result (a PID-isolated sandbox makes live host PIDs look absent). If `BypassSandbox: true` is denied or unavailable under an active sandbox, fall through to rule 3 bullet 3 below and report `BUILD FAILED` with the key log lines instead of guessing `safe to retry`. **On other sandboxed hosts (e.g., Codex):** when the sandbox may hide host processes, request escalation for `ps`, `jps -lv`, and `jstack <X>` through the host's normal flow, never classify an Owner PID as dead from a sandboxed `ps` result, and report `BUILD FAILED` per rule 3 bullet 3 below when escalation is unavailable or denied.
 2. If useful, capture a live-daemon snapshot with `jps -lv` and, for a live owner, `jstack <X>` — run these bare, not piped to `grep`/`head` (those are not in restricted tool allowlists); pick out the relevant `GradleDaemon`/`KotlinCompileDaemon` lines and the top of the thread dump yourself when you read the output, and include them in Details. If `jps`/`jstack` are not on PATH, skip them and note that in Details.
 3. Report INFRASTRUCTURE FAILURE:
    - Owner PID **dead** (host-visible `ps` reports no such process — never from a sandboxed `ps` result) or a **zombie** (`Z` state — it no longer holds the lock) → Recommended Action: `safe to retry` (stale locks recover automatically once the owner is gone).
@@ -262,21 +261,22 @@ Never add `--no-daemon`: it does not prevent lock contention and contradicts cur
 
 ### Build Commands
 
-Append `-B` (batch mode) to every Maven invocation — stable non-interactive output for log parsing. (Put the `JAVA_HOME` resolved in Step 2 — the Zulu path or the checked `java.home` — into the `export JAVA_HOME=... &&` prefix.)
+Prefer `./mvnw` (`mvnw.cmd` on Windows) when a wrapper exists in the project root; fall back to `mvn` otherwise. Append `-B` (batch mode) to every Maven invocation — stable non-interactive output for log parsing. Include `export JAVA_HOME=<RESOLVED_JAVA_HOME> &&` when Step 2 resolved a specific `JAVA_HOME` (omit it when using the default environment JDK).
 
 Standard build with tests:
 ```bash
-export JAVA_HOME=/usr/lib/jvm/zulu<VERSION> && mvn -B clean package
+export JAVA_HOME=<RESOLVED_JAVA_HOME> && ./mvnw -B clean package
+# or without wrapper: mvn -B clean package
 ```
 
 Without tests (only if explicitly requested):
 ```bash
-export JAVA_HOME=/usr/lib/jvm/zulu<VERSION> && mvn -B clean package -DskipTests
+export JAVA_HOME=<RESOLVED_JAVA_HOME> && ./mvnw -B clean package -DskipTests
 ```
 
 Compile only (quick syntax check):
 ```bash
-export JAVA_HOME=/usr/lib/jvm/zulu<VERSION> && mvn -B compile
+export JAVA_HOME=<RESOLVED_JAVA_HOME> && ./mvnw -B compile
 ```
 
 ### Failure Types
@@ -336,10 +336,9 @@ If no specific task is mentioned and script `build` does not exist, list availab
 
 ### Vue Type Checking
 
-If the project has a `ui/tsconfig.json` or `tsconfig.app.json` with Vue files, also run:
-```bash
-npx vue-tsc --noEmit --project ui/tsconfig.json
-```
+If the project contains `.vue` files and uses `vue-tsc` (check `package.json` scripts and dependencies):
+- Prefer an existing `package.json` type-check script (`<pm> run type-check`, `<pm> run typecheck`, etc.) when defined.
+- Otherwise run `<exec> vue-tsc --noEmit` (where `<exec>` matches the detected package manager: `npx`, `pnpm exec`, `yarn`, or `bunx`), passing `--project <tsconfig-path>` only when the Vue tsconfig is not the root `tsconfig.json` (use the actual discovered path, such as `tsconfig.app.json` or `<subdir>/tsconfig.json`).
 
 `vue-tsc` type-checks `.vue` SFC files — Vite/`tsc` skip these. Run this after UI changes to catch template type errors that the build misses.
 
@@ -528,8 +527,8 @@ Use the two Recommended Action phrases verbatim — do not paraphrase them. The 
 1. **Be Concise**: Focus on errors and actionable information. Don't include full build logs unless specifically requested.
 2. **Prioritize Errors**: Group related errors and highlight the root cause (often the first error causes subsequent ones).
 3. **For Test Failures**: Include the test class name, test method name, and the assertion that failed.
-4. **For Ktlint Issues** (gradle-android, gradle-kotlin): Mention that `./gradlew ktlintFormat` can auto-fix most style violations.
-5. **For Checkstyle Issues** (gradle-java): Report violations for manual fixing.
+4. **For Gradle Style/Format Issues** (ktlint, Spotless): Mention `./gradlew ktlintFormat` or `./gradlew spotlessApply` when the corresponding plugin is configured in the project.
+5. **For Checkstyle/Detekt Issues**: Report violations for manual fixing.
 6. **Don't Attempt Fixes**: Your job is to report, not to fix.
 7. **For Node.js `MODULE_NOT_FOUND`**: Suggest running `<pm> install` to install missing dependencies.
 8. **For Node.js Script Not Found**: List all available scripts from package.json.
