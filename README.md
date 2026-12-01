@@ -242,13 +242,14 @@ settings (the background-build polling protocol relies on Claude Code ≥ 2.1.21
   table. When a JVM project declares a required major version (in `AGENTS.md` / `GEMINI.md` /
   `CLAUDE.md`, `pom.xml`, `build.gradle(.kts)`, or `gradle/libs.versions.toml`), it checks an
   explicit path from project instructions, the current `java` on `PATH`
-  (`java -XshowSettings:properties -version`), macOS `/usr/libexec/java_home -v <N>`,
+  (`java -XshowSettings:properties -version`), macOS `/usr/libexec/java_home -F -v <N>`,
   `org.gradle.java.installations.paths` in `~/.gradle/gradle.properties`, and standard JDK
   install roots (`/usr/lib/jvm/`, `~/.sdkman/candidates/java/`, `~/.jdks/`, Mise, asdf) by
   reading each candidate's plain-text `release` file (following symlinks). When no matching
   local path is found for a Gradle project declaring `jvmToolchain`, it lets Gradle resolve
   the toolchain itself; when no version is declared at all, it uses the host's default JDK.
-  It never installs a JDK.
+  It never installs a JDK itself; Gradle may download a toolchain only when the project itself
+  configures toolchain provisioning (for example, the foojay resolver plugin).
 - **`${CLAUDE_SKILL_DIR}` fallback resolution:** Claude Code pre-expands `${CLAUDE_SKILL_DIR}`
   for bundled scripts and references. On other hosts (Antigravity, Codex, OpenCode, etc.), the
   skills resolve their directory from their `SKILL.md` path (for example, the path listed in

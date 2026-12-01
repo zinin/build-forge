@@ -31,6 +31,7 @@ Pass the user's requested task in the prompt. Examples:
 - User says "build release AAB" → prompt: "Run ./gradlew bundleRelease"
 - User says "run tests" → prompt: "Run ./gradlew test"
 - User says "run lint" → prompt: "Run ./gradlew lintDebug"
+- Project without a Gradle wrapper → use `gradle` in place of `./gradlew` in these prompts (e.g., "Run gradle build")
 
 **Node.js projects:**
 - User says "build" → prompt: "Run build"
@@ -38,7 +39,7 @@ Pass the user's requested task in the prompt. Examples:
 - User says "run lint" → prompt: "Run lint"
 - User says "npm test" → prompt: "Run npm test"
 - User says "bun test" → prompt: "Run bun test"
-- User says "type check" (Vue project) → prompt: "Run npx vue-tsc --noEmit"
+- User says "type check" (Vue project) → prompt: "Run Vue type check"
 
 **Go projects:**
 - User says "build" → prompt: "Run go build ./..."
@@ -83,7 +84,7 @@ The runner will auto-detect the project stack. If you know the stack from contex
 **User reports a stuck/hung Gradle build** — run the Daemon Recovery Procedure directly; it does not require a prior agent report.
 
 **Ktlint / Spotless format errors** (Gradle, when configured) —
-1. Dispatch new build-runner agent with `./gradlew ktlintFormat` or `./gradlew spotlessApply` (whichever plugin is configured in the project)
+1. Dispatch new build-runner agent with `./gradlew ktlintFormat` or `./gradlew spotlessApply` (whichever plugin is configured in the project); use `gradle` instead of `./gradlew` when the project has no wrapper
 2. If fixed — dispatch build-runner agent again to retry build
 3. If not fixed — show remaining errors
 
@@ -116,11 +117,11 @@ Run in the MAIN session on Unix-like hosts — the build-runner agent must never
 
 **Harness notes:**
 - **Antigravity (`agy` CLI & App):** When terminal sandboxing is active (`BypassSandbox` is exposed), run `jps`, `./gradlew --stop`, `ps`, `kill`, and `jstack` with `BypassSandbox: true` (keeping `toolSummary` identical if retrying after a sandbox block) so host daemons outside the sandbox are visible and signalable. For the 15 s and 20 s cooldown pauses in steps 4–5, use `schedule` (one-shot timers with `DurationSeconds: 15`, `Prompt: "Continue the Daemon Recovery Procedure: check whether the owner PID survived"` and `DurationSeconds: 20`, `Prompt: "Continue the Daemon Recovery Procedure at step 6 (dispatch one retry)"`) instead of standalone shell `sleep`, and end your turn to wait for the timer wakeup.
-- **Claude Code:** Pass an explicit `600000` ms timeout on `./gradlew --stop`.
+- **Claude Code:** Pass an explicit `600000` ms timeout on `./gradlew --stop` (or `gradle --stop`).
 - **Other sandboxed hosts (e.g., Codex):** Request sandbox escalation so host daemons are visible and signalable; if escalation is unavailable or denied, print the exact recovery steps below for the user to run manually.
 
 1. Run `jps -lv | grep -E 'GradleDaemon|KotlinCompileDaemon'` and note the list (to compare after `--stop`).
-2. Run `./gradlew --stop` in the project directory. This stops EVERY Gradle daemon of this Gradle version on the host — daemons of other projects and IDEs on the same version included (the daemon is shared by version, not by project) — and it does NOT spare busy ones: a busy daemon aborts its in-flight build, failing that build with `Gradle build daemon has been stopped: stop command received`. That collateral is acceptable on a single-project host: recovery runs precisely because a hung daemon holding a global `~/.gradle` lock is already wedging the builds that share it. A hung daemon also does not acknowledge the stop request, so `--stop` can run for minutes — give the call a generous explicit timeout (`600000` ms in Claude Code), and if it is moved to the background anyway, do not wait for it: proceed to step 3 (steps 3–4 deal with the unresponsive owner directly). On a shared multi-project host, aborting neighbors' builds may be unacceptable — when the report names a live owner PID, skip `--stop` and go straight to the identity-checked owner kill in steps 3–4. If the project has no `gradlew` wrapper, skip this step.
+2. Run `./gradlew --stop` in the project directory. This stops EVERY Gradle daemon of this Gradle version on the host — daemons of other projects and IDEs on the same version included (the daemon is shared by version, not by project) — and it does NOT spare busy ones: a busy daemon aborts its in-flight build, failing that build with `Gradle build daemon has been stopped: stop command received`. That collateral is acceptable on a single-project host: recovery runs precisely because a hung daemon holding a global `~/.gradle` lock is already wedging the builds that share it. A hung daemon also does not acknowledge the stop request, so `--stop` can run for minutes — give the call a generous explicit timeout (`600000` ms in Claude Code), and if it is moved to the background anyway, do not wait for it: proceed to step 3 (steps 3–4 deal with the unresponsive owner directly). On a shared multi-project host, aborting neighbors' builds may be unacceptable — when the report names a live owner PID, skip `--stop` and go straight to the identity-checked owner kill in steps 3–4. If the project has no `gradlew` wrapper, run `gradle --stop` instead (the project builds with the installed `gradle`); skip this step only when neither is available.
 3. Target ONLY the lock owner from the agent's report: run `ps -o pid,stat,args -p <owner pid>` and confirm it is still a Gradle/Kotlin daemon (guards against PID reuse; the command line does not reveal which project owns it). If it belongs to another project, an IDE, or another session — do NOT kill it; report to the user and ask. If the report has no owner PID (orphaned background build, manual trigger) — skip steps 3–4: `--stop` plus the pause usually suffices, and a persisting hang will surface a lock owner on the retry.
 4. If confirmed and still alive: `kill <owner pid>`; wait 15 seconds (`sleep 15`, or a `schedule` one-shot timer with `DurationSeconds: 15`, `Prompt: "Continue the Daemon Recovery Procedure: check whether the owner PID survived"` in Antigravity); if it survives — `kill -9 <owner pid>`.
 5. Wait 20 seconds (`sleep 20`, or a `schedule` one-shot timer with `DurationSeconds: 20`, `Prompt: "Continue the Daemon Recovery Procedure at step 6 (dispatch one retry)"` in Antigravity) before retrying — a cancelled daemon is not reused, and an instant retry spawns extra cold daemons.

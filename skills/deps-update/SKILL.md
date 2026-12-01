@@ -19,18 +19,18 @@ Determine project stack by checking project instruction files (`AGENTS.md`, `GEM
 
 #### 2a. Gradle Plugins
 Use skill **`gradle-plugin-updater`** (`build-forge:gradle-plugin-updater`):
-- Check plugins in `build.gradle(.kts)`, `settings.gradle(.kts)`, and `gradle/libs.versions.toml` (plus any `gradle/*.versions.toml`)
-- For Android Gradle Plugin (`com.android.application`, `com.android.library`, etc.), check `com.android.tools.build:gradle` via **`google-maven-updater`** (`build-forge:google-maven-updater`)
+- Check plugins in `build.gradle(.kts)`, `settings.gradle(.kts)`, and `gradle/libs.versions.toml` (plus any other `*.versions.toml` catalog)
+- Skip Android Gradle Plugin (`com.android.application`, `com.android.library`, etc.) here: step 2b checks it as `com.android.tools.build:gradle` via **`google-maven-updater`** (`build-forge:google-maven-updater`)
 - Update to latest stable versions
 
 #### 2b. AndroidX/Google Libraries (whenever Google Maven artifacts are used)
 Use skill **`google-maven-updater`** (`build-forge:google-maven-updater`):
-- Check Android Gradle Plugin (`com.android.tools.build:gradle`), AndroidX dependencies (`androidx.*`, Compose BOM), and Google libraries (Material, Play Services, Firebase) across `build.gradle(.kts)` and `gradle/libs.versions.toml`
+- Check Android Gradle Plugin (`com.android.tools.build:gradle`), AndroidX dependencies (`androidx.*`, Compose BOM), and Google libraries (Material, Play Services, Firebase) across `build.gradle(.kts)` of all modules, `settings.gradle(.kts)`, and every version catalog (`gradle/libs.versions.toml` plus any other `*.versions.toml`)
 - Update to latest stable versions
 
 #### 2c. Other Libraries
 Use MCP **`sonatype-mcp`** (see [Using MCP `sonatype-mcp`](#using-mcp-sonatype-mcp) below):
-- Check dependencies in `build.gradle(.kts)` of all modules and in `gradle/libs.versions.toml` (plus any `gradle/*.versions.toml`)
+- Check dependencies in `build.gradle(.kts)` of all modules and in `gradle/libs.versions.toml` (plus any other `*.versions.toml` catalog)
 - Call `getLatestComponentVersion` first as the primary version source of truth; optionally follow with `getRecommendedComponentVersions` for security/quality details
 - Update to latest stable compatible versions
 - If `sonatype-mcp` is unavailable, skip this step cleanly and list unchecked libraries under `## Not updated (reason)` as `sonatype-mcp not connected` (still complete steps 2a and 2b)
@@ -63,8 +63,8 @@ Use MCP **`sonatype-mcp`** (see [Using MCP `sonatype-mcp`](#using-mcp-sonatype-m
 
 **Gradle:**
 - `build.gradle` / `build.gradle.kts` (root)
-- `settings.gradle` / `settings.gradle.kts`
-- `gradle/libs.versions.toml` and `gradle/*.versions.toml` (version catalogs)
+- `**/settings.gradle` / `**/settings.gradle.kts` (root and nested builds such as `build-logic/`)
+- `**/*.versions.toml` (version catalogs, e.g. `gradle/libs.versions.toml`)
 - `**/build.gradle` / `**/build.gradle.kts` (all modules)
 
 **Maven:**

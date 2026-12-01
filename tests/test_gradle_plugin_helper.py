@@ -195,6 +195,7 @@ class TestGradlePluginHelper(unittest.TestCase):
             (root / "gradle" / "libs.versions.toml").write_text("", encoding="utf-8")
             (root / "gradle" / "test.versions.toml").write_text("", encoding="utf-8")
             (root / "gradle" / "wrapper.properties").write_text("", encoding="utf-8")
+            (root / "gradle" / "other.toml").write_text("", encoding="utf-8")
             (root / "sub").mkdir()
             (root / "sub" / "settings.gradle").write_text("", encoding="utf-8")
 

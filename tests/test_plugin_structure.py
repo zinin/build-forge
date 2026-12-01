@@ -223,7 +223,6 @@ class TestPluginStructure(unittest.TestCase):
 
         raw_tools = metadata.get("tools", "")
         parsed_tools = [entry.strip() for entry in raw_tools.split(",") if entry.strip()]
-        self.assertEqual(len(parsed_tools), len(EXPECTED_BUILD_RUNNER_TOOLS))
         self.assertEqual(parsed_tools, EXPECTED_BUILD_RUNNER_TOOLS)
 
         self.assertEqual(
@@ -616,9 +615,19 @@ class TestPluginStructure(unittest.TestCase):
             readme,
             "README.md allowlist count must stay accurate after tool expansion",
         )
+        self.assertIn(
+            "%d-entry" % len(EXPECTED_BUILD_RUNNER_TOOLS),
+            readme,
+            "README.md allowlist count must match EXPECTED_BUILD_RUNNER_TOOLS",
+        )
         self.assertIn("libs.versions.toml", readme)
 
         changelog = changelog_path.read_text(encoding="utf-8")
+        self.assertIn(
+            "%d entries" % len(EXPECTED_BUILD_RUNNER_TOOLS),
+            changelog,
+            "CHANGELOG.md allowlist count must match EXPECTED_BUILD_RUNNER_TOOLS",
+        )
         headings = re.findall(r"^##\s+.+$", changelog, re.MULTILINE)
         self.assertTrue(headings, "No release headings found in CHANGELOG.md")
         self.assertEqual(

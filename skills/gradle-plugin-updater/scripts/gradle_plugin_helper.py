@@ -228,7 +228,7 @@ def main():
             'commands': {
                 'search': 'Search for plugins - usage: search <term>',
                 'versions': 'Get plugin versions - usage: versions <plugin-id>',
-                'find-files': 'Find Gradle build files - usage: find-files [path]'
+                'find-files': 'Find Gradle build, settings, and version-catalog files - usage: find-files [path]'
             }
         }, indent=2))
         sys.exit(1)

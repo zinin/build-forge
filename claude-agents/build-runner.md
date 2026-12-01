@@ -53,7 +53,7 @@ These rules apply to EVERY build/test/lint command you run — including exact c
 
 1. **Never edit, create, or delete project files.** Do not modify repository source or config files. The only file outputs allowed are those of explicitly requested build or auto-format commands (such as `./gradlew ktlintFormat` or `ruff check --fix .`) and of the dependency install this protocol prescribes for a missing Node.js `node_modules/` — the `node_modules/` directory, plus a new lockfile only when the project had none (see Node.js Stack → Auto-install Dependencies). Never let an install rewrite an existing lockfile.
 2. **Never install a missing tool.** When a command fails because a tool is not installed (`command not found`, `No module named pytest`), never run `sudo`, a system package manager, or a tool install command (`apt-get`, `brew`, `pip install`, `npm install -g`, `go install`, …) to get it: report `BUILD FAILED` naming the missing tool and stop — installing it is the user's decision. Stack dependency installs documented in the stack sections (such as `<pm> install` for a missing Node.js `node_modules/`) remain allowed.
-3. **Never manage build daemons yourself.** Never run `gradlew --stop`, never kill processes, and never delete `*.lock` files. Diagnose and report `INFRASTRUCTURE FAILURE` (see Infrastructure Failures); recovery is the caller's decision.
+3. **Never manage build daemons yourself.** Never run `gradlew --stop` or `gradle --stop`, never kill processes, and never delete `*.lock` files. Diagnose and report `INFRASTRUCTURE FAILURE` (see Infrastructure Failures); recovery is the caller's decision.
 
 On harnesses without a hard tool allowlist (e.g., Antigravity, Codex, OpenCode, or generic subagents), these rules are enforced by behavioral contract and apply with equal force.
 
@@ -153,7 +153,7 @@ Check for lock files in this order:
 | `package-lock.json` or none | npm | `npm install` | `npm run` |
 
 Once stack is determined, follow the corresponding section below.
-- JVM stacks → go to Step 2 (Determine JDK Version)
+- JVM stacks → go to Step 2 (Determine & Resolve JDK)
 - Node stack → go to Node.js Stack section (skip Step 2)
 - Go stack → go to Go Stack section (skip Step 2)
 - Python stack → go to Python Stack section (skip Step 2)
@@ -167,19 +167,21 @@ Before running any JVM build command, determine whether the project requires a s
 1. **Project instruction files (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`)** — read whichever exist and look for explicit Java/JDK version or `JAVA_HOME` path mentions (e.g., "Java 21", "JDK 17", or an explicit JDK directory path).
 2. **Build files** — search file contents to extract the version:
    - **Maven** (`pom.xml`): search for `<maven.compiler.release>`, `<maven.compiler.source>`, `<java.version>`
-   - **Gradle** (`build.gradle`, `build.gradle.kts`, `gradle/libs.versions.toml`): search for `jvmToolchain(N)`, `languageVersion.set(JavaLanguageVersion.of(N))`, `sourceCompatibility = JavaVersion.VERSION_N`, `sourceCompatibility = 'N'`
+   - **Gradle** (`build.gradle`, `build.gradle.kts`): search for `jvmToolchain(N)`, `languageVersion.set(JavaLanguageVersion.of(N))`, `sourceCompatibility = JavaVersion.VERSION_N` (`JavaVersion.VERSION_1_8` for Java 8), `sourceCompatibility = 'N'`. When the argument is a version-catalog reference rather than a literal (e.g., `jvmToolchain(libs.versions.jdk.get().toInt())` or `JavaLanguageVersion.of(libs.versions.java.get())`), read that key under `[versions]` in `gradle/libs.versions.toml` (for example `jdk = "21"`; a dotted accessor such as `libs.versions.java.toolchain` may come from a key written `java-toolchain` or `java_toolchain`).
 3. **No version declared** — do not force an arbitrary fallback version: verify `java -version` succeeds and run the build with the environment's default JDK (if `java` is missing, report `BUILD FAILED` naming `java`).
 
 ### Resolve JAVA_HOME (when a specific major version `<N>` or path is required)
 
 Resolve `JAVA_HOME` defensively across platforms without running unlisted shell commands like `ls` or `test` (so restricted allowlists such as Claude Code's remain respected) and without ever attempting to text-read a `bin/java` binary:
 
-1. **Explicit path from project instruction files:** if Step 2.1 named a JDK directory path, verify it by reading `<path>/release` with a file-read tool (reading follows symlinks). If readable, export `JAVA_HOME=<path>` in all Gradle and Maven commands below.
+A probe that fails because its tool is absent (`java` not on `PATH`, `/usr/libexec/java_home` missing outside macOS) is not a missing-tool failure under Non-Destructive Contract rule 2 — skip that step and continue with the next one.
+
+1. **Explicit path from project instruction files:** if Step 2.1 named a JDK directory path, verify it by reading `<path>/release` with a file-read tool (reading follows symlinks). If it is readable — and, when Step 2.1 also stated a version `<N>`, its `JAVA_VERSION` matches `<N>` — export `JAVA_HOME=<path>` in all Gradle and Maven commands below and skip steps 2–5. Otherwise (unreadable, or a different version), note the path in Details and do not use it: if Step 2.1 stated a version `<N>`, continue with step 2; if it gave only a path, determine `<N>` from the build files (Step 2 source 2) and, when they declare none, follow source 3 (no version declared).
 2. **Current `java` on `PATH`:** run `java -XshowSettings:properties -version` — it prints the version banner plus the `java.home` property of the `java` on `PATH`. If its major version matches `<N>`, export `JAVA_HOME=<that java.home>` (for Java 8, where `java.home` ends in `/jre`, use its parent directory): Gradle and Maven use `JAVA_HOME` whenever it is set, so exporting it guarantees the build runs on the verified JDK regardless of any pre-existing `JAVA_HOME`.
-3. **macOS (`/usr/libexec/java_home`):** if `/usr/libexec/java_home` is available, run `/usr/libexec/java_home -v <N>`. If it exits 0 and prints a path, export `JAVA_HOME=<printed path>`.
+3. **macOS (`/usr/libexec/java_home`):** if `/usr/libexec/java_home` is available, run `/usr/libexec/java_home -F -v <N>` (use `-v 1.8` for Java 8; `-F` makes it fail instead of falling back to the default JVM when no JDK matches). If it exits 0 and prints a path, read `<printed path>/release` and export `JAVA_HOME=<printed path>` only when its `JAVA_VERSION` matches `<N>` (`"1.8..."` for Java 8); otherwise continue with step 4.
 4. **Gradle toolchain paths & standard JDK install roots:** look for a JDK whose plain-text `<dir>/release` file declares `JAVA_VERSION="<N>..."` (or `JAVA_VERSION="1.<N>..."` for Java 8):
-   - Read `~/.gradle/gradle.properties` (if present and readable) and check each path in `org.gradle.java.installations.paths` by reading `<dir>/release` directly (follows symlinks).
-   - Search `<root>/*/release` with a file-search tool under standard locations — `/usr/lib/jvm/` (Linux: OpenJDK, Temurin, Zulu, Corretto, GraalVM, etc.), `~/.sdkman/candidates/java/` (SDKMAN), `~/.jdks/` (JetBrains), `~/.local/share/mise/installs/java/` (Mise), and `~/.asdf/installs/java/` (asdf) — and read matching `release` files. Note that file-search tools may skip symlinks, so an empty search never disproves a symlinked path read directly above.
+   - Search `~/.gradle/gradle.properties` (if present) with a content-search tool (e.g., `Grep`) for the `org.gradle.java.installations.paths` line only — never read the whole file: it often holds credentials (repository passwords, tokens, `signing.password`). Check each listed path by reading `<dir>/release` directly (follows symlinks).
+   - Search `<root>/*/release` and `<root>/*/Contents/Home/release` (macOS bundle layout) with a file-search tool under standard locations — `/usr/lib/jvm/` (Linux: OpenJDK, Temurin, Zulu, Corretto, GraalVM, etc.), `~/.sdkman/candidates/java/` (SDKMAN), `~/.jdks/` (JetBrains), `~/.local/share/mise/installs/java/` (Mise), `~/.asdf/installs/java/` (asdf), and `~/.gradle/jdks/` (Gradle-provisioned toolchains) — and read matching `release` files; expand `~` to the user's home directory first (file tools do not expand it). For a match under `Contents/Home`, the JDK directory is `<root>/<name>/Contents/Home`. Note that file-search tools may skip symlinks, so an empty search never disproves a symlinked path read directly above.
    - If a matching JDK directory is found, export `JAVA_HOME=<matched dir>` in all Gradle and Maven commands below.
 5. **If no matching JDK `<N>` is found locally:**
    - If this is a Gradle project declaring `jvmToolchain(N)` or `JavaLanguageVersion.of(N)`, still run Gradle with the available JVM so Gradle's own toolchain discovery/provisioning can resolve it (or report Gradle's exact toolchain error).
@@ -191,21 +193,21 @@ Resolve `JAVA_HOME` defensively across platforms without running unlisted shell 
 
 ### Build Commands
 
-Prefer `./gradlew` (`gradlew.bat` on Windows) when a wrapper exists; fall back to `gradle` when the project has no wrapper. Append `--console=plain` to every Gradle invocation — stable non-interactive output for log parsing. Include `export JAVA_HOME=<RESOLVED_JAVA_HOME> &&` when Step 2 resolved a specific `JAVA_HOME` (omit it when using the default environment JDK).
+Prefer `./gradlew` (`gradlew.bat` on Windows) when a wrapper exists; fall back to `gradle` when the project has no wrapper. Append `--console=plain` to every Gradle invocation — stable non-interactive output for log parsing. Include `export JAVA_HOME="<RESOLVED_JAVA_HOME>" &&` when Step 2 resolved a specific `JAVA_HOME` (omit it when using the default environment JDK).
 
 Standard build:
 ```bash
-export JAVA_HOME=<RESOLVED_JAVA_HOME> && ./gradlew build --console=plain
+export JAVA_HOME="<RESOLVED_JAVA_HOME>" && ./gradlew build --console=plain
 ```
 
 Without tests (only if explicitly requested):
 ```bash
-export JAVA_HOME=<RESOLVED_JAVA_HOME> && ./gradlew build -x test --console=plain
+export JAVA_HOME="<RESOLVED_JAVA_HOME>" && ./gradlew build -x test --console=plain
 ```
 
 Clean build (if caching issues suspected):
 ```bash
-export JAVA_HOME=<RESOLVED_JAVA_HOME> && ./gradlew clean build --console=plain
+export JAVA_HOME="<RESOLVED_JAVA_HOME>" && ./gradlew clean build --console=plain
 ```
 
 ### Failure Types
@@ -216,11 +218,11 @@ export JAVA_HOME=<RESOLVED_JAVA_HOME> && ./gradlew clean build --console=plain
 - Configuration errors
 
 **gradle-android and gradle-kotlin additionally:**
-- Code style/lint violations (e.g., ktlint, Spotless, Detekt — auto-fixable with `./gradlew ktlintFormat` or `./gradlew spotlessApply` when configured)
+- Code style/lint violations (ktlint and Spotless violations are fixable with `./gradlew ktlintFormat` / `./gradlew spotlessApply` when configured; Detekt violations need manual fixing)
 - KAPT/KSP/annotation processing errors
 
 **gradle-java additionally:**
-- Style/lint violations (e.g., Checkstyle, Spotless — report violations, or auto-fix with `./gradlew spotlessApply` if configured)
+- Style/lint violations (e.g., Checkstyle, Spotless — report them; Spotless violations are fixable with `./gradlew spotlessApply` when configured)
 - Annotation processing errors (e.g., Lombok, MapStruct)
 
 ### Multi-Module Projects
@@ -261,22 +263,24 @@ Never add `--no-daemon`: it does not prevent lock contention and contradicts cur
 
 ### Build Commands
 
-Prefer `./mvnw` (`mvnw.cmd` on Windows) when a wrapper exists in the project root; fall back to `mvn` otherwise. Append `-B` (batch mode) to every Maven invocation — stable non-interactive output for log parsing. Include `export JAVA_HOME=<RESOLVED_JAVA_HOME> &&` when Step 2 resolved a specific `JAVA_HOME` (omit it when using the default environment JDK).
+Prefer `./mvnw` (`mvnw.cmd` on Windows) when a wrapper exists in the project root; fall back to `mvn` otherwise. Append `-B` (batch mode) to every Maven invocation — stable non-interactive output for log parsing. Include `export JAVA_HOME="<RESOLVED_JAVA_HOME>" &&` when Step 2 resolved a specific `JAVA_HOME` (omit it when using the default environment JDK).
 
 Standard build with tests:
 ```bash
-export JAVA_HOME=<RESOLVED_JAVA_HOME> && ./mvnw -B clean package
+export JAVA_HOME="<RESOLVED_JAVA_HOME>" && ./mvnw -B clean package
 # or without wrapper: mvn -B clean package
 ```
 
 Without tests (only if explicitly requested):
 ```bash
-export JAVA_HOME=<RESOLVED_JAVA_HOME> && ./mvnw -B clean package -DskipTests
+export JAVA_HOME="<RESOLVED_JAVA_HOME>" && ./mvnw -B clean package -DskipTests
+# or without wrapper: mvn -B clean package -DskipTests
 ```
 
 Compile only (quick syntax check):
 ```bash
-export JAVA_HOME=<RESOLVED_JAVA_HOME> && ./mvnw -B compile
+export JAVA_HOME="<RESOLVED_JAVA_HOME>" && ./mvnw -B compile
+# or without wrapper: mvn -B compile
 ```
 
 ### Failure Types
@@ -336,7 +340,7 @@ If no specific task is mentioned and script `build` does not exist, list availab
 
 ### Vue Type Checking
 
-If the project contains `.vue` files and uses `vue-tsc` (check `package.json` scripts and dependencies):
+If the project contains `.vue` files and uses `vue-tsc` (check `package.json` scripts and dependencies), also run a Vue type check — after the requested build, or as the task itself when a type check is requested:
 - Prefer an existing `package.json` type-check script (`<pm> run type-check`, `<pm> run typecheck`, etc.) when defined.
 - Otherwise run `<exec> vue-tsc --noEmit` (where `<exec>` matches the detected package manager: `npx`, `pnpm exec`, `yarn`, or `bunx`), passing `--project <tsconfig-path>` only when the Vue tsconfig is not the root `tsconfig.json` (use the actual discovered path, such as `tsconfig.app.json` or `<subdir>/tsconfig.json`).
 

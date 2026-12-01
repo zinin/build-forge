@@ -1,6 +1,6 @@
 ---
 name: gradle-plugin-updater
-description: "Search and update Gradle plugins using the official Gradle Plugin Portal (plugins.gradle.org). Use this skill when users need to: (1) Find Gradle plugins by name or functionality, (2) Check the latest version of a specific plugin, (3) Update plugin versions in build.gradle or build.gradle.kts files, (4) Discover all Gradle build files in a project, or (5) Get information about available plugin versions."
+description: "Search and update Gradle plugins using the official Gradle Plugin Portal (plugins.gradle.org). Use this skill when users need to: (1) Find Gradle plugins by name or functionality, (2) Check the latest version of a specific plugin, (3) Update plugin versions in build.gradle(.kts), settings.gradle(.kts), or Gradle version catalogs (*.versions.toml), (4) Discover all Gradle build, settings, and version-catalog files in a project, or (5) Get information about available plugin versions."
 ---
 
 # Gradle Plugin Updater
@@ -139,7 +139,8 @@ To update a plugin version in a Gradle build file or version catalog:
 3. Look for patterns like:
     - `id 'plugin.id' version '1.0.0'` (Groovy DSL)
     - `id("plugin.id") version "1.0.0"` (Kotlin DSL)
-    - `my-plugin = { id = "plugin.id", version.ref = "myPlugin" }` or `version = "1.0.0"` (Gradle Version Catalog `gradle/libs.versions.toml`)
+    - `my-plugin = { id = "plugin.id", version.ref = "myPlugin" }` (Gradle Version Catalog `[plugins]`) — update the referenced key under `[versions]` (`myPlugin = "1.0.0"`); that key may be shared by other entries (e.g., one `agp` or `kotlin` key for several plugins and libraries), so check every entry that uses it before bumping
+    - `my-plugin = { id = "plugin.id", version = "1.0.0" }` or shorthand `my-plugin = "plugin.id:1.0.0"` (Gradle Version Catalog, inline version)
     - `classpath "group:artifact:1.0.0"` (legacy format)
 
 **Groovy DSL Update Example:**
@@ -181,13 +182,30 @@ dependencies {
 }
 ```
 
+**Version Catalog Update Example** (`gradle/libs.versions.toml`):
+```toml
+# Before
+[versions]
+liquibase = "2.1.0"
+
+[plugins]
+liquibase = { id = "org.liquibase.gradle", version.ref = "liquibase" }
+
+# After
+[versions]
+liquibase = "2.2.0"
+
+[plugins]
+liquibase = { id = "org.liquibase.gradle", version.ref = "liquibase" }
+```
+
 ## Common Use Cases
 
 ### Check and Update a Specific Plugin
 
 1. Get latest version: `python3 "${CLAUDE_SKILL_DIR}/scripts/gradle_plugin_helper.py" versions org.liquibase.gradle`
 2. Find build files: `python3 "${CLAUDE_SKILL_DIR}/scripts/gradle_plugin_helper.py" find-files`
-3. Read and edit each build file to update the plugin version
+3. Read and edit each build file or version catalog to update the plugin version
 
 ### Search for a Plugin by Functionality
 

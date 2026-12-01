@@ -120,6 +120,25 @@ classpath "org.liquibase:liquibase-gradle-plugin:2.1.0"
 classpath "org.liquibase:liquibase-gradle-plugin:2.2.0"
 ```
 
+### Pattern 3: Version Catalog Update
+```toml
+# Before
+[versions]
+liquibase = "2.1.0"
+
+[plugins]
+liquibase = { id = "org.liquibase.gradle", version.ref = "liquibase" }
+
+# After
+[versions]
+liquibase = "2.2.0"
+
+[plugins]
+liquibase = { id = "org.liquibase.gradle", version.ref = "liquibase" }
+```
+
+Bump the key under `[versions]`; it may be shared by several entries, so check every entry that references it.
+
 ## Version Number Formats
 
 Common version formats:

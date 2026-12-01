@@ -1,6 +1,6 @@
 ---
 name: google-maven-updater
-description: "Use when checking or updating AndroidX, Firebase, Google Play Services, or other Google Maven dependencies. Use this skill to: (1) Find latest versions of androidx.* libraries, (2) Check Compose BOM versions, (3) Search for Google/Android libraries by name, (4) Get version history for any artifact in maven.google.com."
+description: "Use when checking or updating the Android Gradle Plugin (com.android.tools.build:gradle), AndroidX, Firebase, Google Play Services, or other Google Maven dependencies. Use this skill to: (1) Find latest versions of androidx.* libraries, (2) Check Compose BOM versions, (3) Search for Google/Android libraries by name, (4) Get version history for any artifact in maven.google.com."
 ---
 
 # Google Maven Updater
@@ -96,13 +96,13 @@ Returns both stable and pre-release versions, sorted by version number.
 
 ## Workflow: Update Dependencies
 
-1. **Check current versions** in `build.gradle(.kts)` and `gradle/libs.versions.toml` (if used)
+1. **Check current versions** in `build.gradle(.kts)`, `settings.gradle(.kts)`, and version catalogs (`gradle/libs.versions.toml`, other `*.versions.toml`), if used
 2. **Get latest versions:**
    ```bash
    python3 "${CLAUDE_SKILL_DIR}/scripts/google_maven_helper.py" latest androidx.core core-ktx
    python3 "${CLAUDE_SKILL_DIR}/scripts/google_maven_helper.py" latest androidx.compose compose-bom
    ```
-3. **Update versions** in build file
+3. **Update versions** in the build file or version catalog (for a `version.ref`, update the referenced key under `[versions]` — other entries may share it)
 4. **Verify changes** by running the `build` skill (`/build-forge:build`, `$build-forge:build`, or skill `build` depending on your host)
 
 ## Version Filtering
