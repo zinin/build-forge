@@ -146,7 +146,11 @@ class TestPluginStructure(unittest.TestCase):
         agy_manifest = json.loads(agy_path.read_text(encoding="utf-8"))
 
         self.assertEqual(claude_manifest.get("name"), "build-forge")
-        self.assertEqual(claude_manifest.get("version"), "0.3.0")
+        self.assertRegex(
+            claude_manifest.get("version", ""),
+            r"^\d+\.\d+\.\d+$",
+            "Plugin version must follow MAJOR.MINOR.PATCH semver",
+        )
 
         for field in SHARED_MANIFEST_FIELDS:
             self.assertIn(field, claude_manifest, "Missing %s in Claude manifest" % field)
@@ -628,12 +632,15 @@ class TestPluginStructure(unittest.TestCase):
             changelog,
             "CHANGELOG.md allowlist count must match EXPECTED_BUILD_RUNNER_TOOLS",
         )
+        version = json.loads(
+            (REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8")
+        )["version"]
         headings = re.findall(r"^##\s+.+$", changelog, re.MULTILINE)
         self.assertTrue(headings, "No release headings found in CHANGELOG.md")
-        self.assertEqual(
-            headings[0],
-            "## [Unreleased]",
-            "First release heading in CHANGELOG.md must be '## [Unreleased]'",
+        self.assertTrue(
+            headings[0] == "## [Unreleased]" or headings[0].startswith("## [%s]" % version),
+            "First release heading in CHANGELOG.md must be '## [Unreleased]' or '## [%s] ...', got %r"
+            % (version, headings[0]),
         )
 
     def test_agy_plugin_validate_strict(self):

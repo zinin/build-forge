@@ -2,7 +2,7 @@
 
 All notable changes to build-forge will be documented here.
 
-## [Unreleased]
+## [0.4.0] - 2026-12-01
 
 ### Added
 - **Native Antigravity plugin manifest** (`.antigravity-plugin/plugin.json`, schema v1, `suggestedPrompts`), passing `agy plugin validate . --strict` with 0 errors and 0 warnings.
