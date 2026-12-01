@@ -37,7 +37,7 @@ For plugins not in Gradle Portal (Kotlin, JaCoCo), invoke `sonatype-mcp` using y
 | **Antigravity (`agy` CLI & App)** | Check `# sonatype-mcp` in `<mcp_servers>`. For Lazy tools (default), read `<appDataDir>/mcp/sonatype-mcp/<tool>.json` and call `call_mcp_tool(ServerName: "sonatype-mcp", ToolName: "<tool>", Arguments: ...)`; call directly if listed under `Eager:`. |
 | **Codex** | `mcp__sonatype_mcp__<tool>` |
 | **Grok** | `sonatype-mcp__<tool>` via `use_tool` (check availability with `search_tool`) |
-| **Other harnesses** | Invoke `getLatestComponentVersion` / `getRecommendedComponentVersions` on the `sonatype-mcp` MCP server (or whichever registered MCP server exposes those tools) through the host's MCP mechanism |
+| **Other harnesses** | Invoke `getLatestComponentVersion` / `getRecommendedComponentVersions` on the `sonatype-mcp` MCP server through the host's MCP mechanism |
 
 Use this algorithm:
 
