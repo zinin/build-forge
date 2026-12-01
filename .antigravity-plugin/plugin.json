@@ -1,0 +1,16 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "build-forge",
+  "version": "0.3.0",
+  "displayName": "Build Forge",
+  "description": "Build/test/lint delegation and JVM/Android dependency updates (Gradle plugins, Google Maven)",
+  "author": { "name": "Alexander V. Zinin", "email": "azinin@gmail.com", "url": "https://github.com/zinin" },
+  "repository": "https://github.com/zinin/build-forge",
+  "license": "MIT",
+  "keywords": ["agent-skills", "build", "gradle", "maven", "android", "dependencies"],
+  "suggestedPrompts": [
+    "Build and test this project using /build-forge:build",
+    "Update project dependencies with /build-forge:deps-update",
+    "Check for Gradle plugin updates using /build-forge:gradle-plugin-updater"
+  ]
+}

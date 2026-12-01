@@ -3,6 +3,7 @@
 Helper script for working with Gradle plugins via plugins.gradle.org
 """
 
+import http.client
 import sys
 import json
 import re
@@ -18,7 +19,6 @@ class PluginVersionParser(HTMLParser):
         super().__init__()
         self.plugin_id = plugin_id
         self.versions = []
-        self.latest_version = None
         self.in_version_section = False
         self.current_version = None
 
@@ -34,19 +34,6 @@ class PluginVersionParser(HTMLParser):
                 version = match.group(1)
                 if version and version not in self.versions:
                     self.versions.append(version)
-
-    def handle_data(self, data):
-        # Try to find latest version from page text
-        data = data.strip()
-        if data and not self.latest_version:
-            # Look for version patterns like "2.2.0" or "1.0.0-beta"
-            version_pattern = r'\d+\.\d+[\.\d\w-]*'
-            match = re.search(version_pattern, data)
-            if match and len(self.versions) == 0:
-                potential_version = match.group(0)
-                # Basic validation - should start with digit
-                if potential_version[0].isdigit():
-                    self.latest_version = potential_version
 
 
 class PluginSearchParser(HTMLParser):
@@ -71,6 +58,59 @@ class PluginSearchParser(HTMLParser):
                     self.plugins.append({'id': plugin_id, 'url': f'https://plugins.gradle.org{href}'})
 
 
+def _fetch_html(url):
+    """Fetch HTML text from URL using a browser-like User-Agent."""
+    req = Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+    with urlopen(req, timeout=10) as response:
+        return response.read().decode('utf-8')
+
+
+def _run_plugin_request(context_fields, fn):
+    """Execute fn() and classify HTTP, network, and unexpected failures."""
+    try:
+        return fn()
+    except HTTPError as e:
+        try:
+            code = e.code
+            reason = e.reason
+        finally:
+            e.close()
+        return {
+            'success': False,
+            'error_type': 'not_found' if code == 404 else 'http',
+            'error': f'HTTP error {code}: {reason}',
+            **context_fields,
+        }
+    except URLError as e:
+        return {
+            'success': False,
+            'error_type': 'network',
+            'error': f'URL error: {e.reason}',
+            **context_fields,
+        }
+    except http.client.InvalidURL as e:
+        return {
+            'success': False,
+            'error_type': 'unexpected',
+            'error': f'Invalid URL: {e}',
+            **context_fields,
+        }
+    except (TimeoutError, OSError, http.client.HTTPException) as e:
+        return {
+            'success': False,
+            'error_type': 'network',
+            'error': f'Network error: {e}',
+            **context_fields,
+        }
+    except Exception as e:
+        return {
+            'success': False,
+            'error_type': 'unexpected',
+            'error': f'Unexpected error: {str(e)}',
+            **context_fields,
+        }
+
+
 def search_plugins(search_term):
     """
     Search for Gradle plugins
@@ -79,15 +119,12 @@ def search_plugins(search_term):
         search_term: Plugin name or ID to search for
 
     Returns:
-        List of matching plugins with their IDs and URLs
+        Dictionary with `success`, `search_term`, `search_url` and `plugins` (a list of `{'id', 'url'}` entries), or an error result with `error_type`
     """
-    try:
+    def _run():
         encoded_term = quote(search_term)
         url = f'https://plugins.gradle.org/search?term={encoded_term}'
-
-        req = Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-        with urlopen(req, timeout=10) as response:
-            html = response.read().decode('utf-8')
+        html = _fetch_html(url)
 
         parser = PluginSearchParser()
         parser.feed(html)
@@ -99,24 +136,7 @@ def search_plugins(search_term):
             'plugins': parser.plugins
         }
 
-    except HTTPError as e:
-        return {
-            'success': False,
-            'error': f'HTTP error {e.code}: {e.reason}',
-            'search_term': search_term
-        }
-    except URLError as e:
-        return {
-            'success': False,
-            'error': f'URL error: {e.reason}',
-            'search_term': search_term
-        }
-    except Exception as e:
-        return {
-            'success': False,
-            'error': f'Unexpected error: {str(e)}',
-            'search_term': search_term
-        }
+    return _run_plugin_request({'search_term': search_term}, _run)
 
 
 def get_plugin_versions(plugin_id):
@@ -129,12 +149,9 @@ def get_plugin_versions(plugin_id):
     Returns:
         Dictionary with version information
     """
-    try:
-        url = f'https://plugins.gradle.org/plugin/{plugin_id}'
-
-        req = Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-        with urlopen(req, timeout=10) as response:
-            html = response.read().decode('utf-8')
+    def _run():
+        url = f'https://plugins.gradle.org/plugin/{quote(plugin_id, safe="")}'
+        html = _fetch_html(url)
 
         parser = PluginVersionParser(plugin_id)
         parser.feed(html)
@@ -146,11 +163,22 @@ def get_plugin_versions(plugin_id):
             latest_from_tag = latest_match.group(1)
             if latest_from_tag not in parser.versions:
                 parser.versions.insert(0, latest_from_tag)
-            if not parser.latest_version:
-                parser.latest_version = latest_from_tag
 
         # Determine latest version (first version in list from HTML order)
-        latest = (parser.versions[0] if parser.versions else None) or parser.latest_version
+        if not parser.versions:
+            return {
+                'success': False,
+                'error_type': 'parse',
+                'error': (
+                    'No version information on the plugin page (no /plugin/<id>/<version> links '
+                    'and no plugin-id-version tag); the page may not be a Gradle Plugin Portal '
+                    'plugin page or its format changed'
+                ),
+                'plugin_id': plugin_id,
+                'plugin_url': url,
+            }
+
+        latest = parser.versions[0]
 
         return {
             'success': True,
@@ -161,35 +189,18 @@ def get_plugin_versions(plugin_id):
             'total_versions': len(parser.versions)
         }
 
-    except HTTPError as e:
-        return {
-            'success': False,
-            'error': f'HTTP error {e.code}: {e.reason}',
-            'plugin_id': plugin_id
-        }
-    except URLError as e:
-        return {
-            'success': False,
-            'error': f'URL error: {e.reason}',
-            'plugin_id': plugin_id
-        }
-    except Exception as e:
-        return {
-            'success': False,
-            'error': f'Unexpected error: {str(e)}',
-            'plugin_id': plugin_id
-        }
+    return _run_plugin_request({'plugin_id': plugin_id}, _run)
 
 
 def find_gradle_files(start_path='.'):
     """
-    Find all build.gradle and build.gradle.kts files in the directory tree
+    Find Gradle build files, settings files, and version catalogs in the directory tree
 
     Args:
         start_path: Starting directory for search (default: current directory)
 
     Returns:
-        List of paths to Gradle build files
+        List of paths to Gradle build, settings, and version-catalog files
     """
     import os
     gradle_files = []
@@ -199,7 +210,10 @@ def find_gradle_files(start_path='.'):
         dirs[:] = [d for d in dirs if d not in ['.git', '.gradle', 'build', 'node_modules']]
 
         for file in files:
-            if file in ['build.gradle', 'build.gradle.kts']:
+            if (
+                file in ('build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts')
+                or file.endswith('.versions.toml')
+            ):
                 gradle_files.append(os.path.join(root, file))
 
     return gradle_files
@@ -209,11 +223,12 @@ def main():
     if len(sys.argv) < 2:
         print(json.dumps({
             'success': False,
+            'error_type': 'usage',
             'error': 'Usage: gradle_plugin_helper.py <command> [args]',
             'commands': {
                 'search': 'Search for plugins - usage: search <term>',
                 'versions': 'Get plugin versions - usage: versions <plugin-id>',
-                'find-files': 'Find Gradle build files - usage: find-files [path]'
+                'find-files': 'Find Gradle build, settings, and version-catalog files - usage: find-files [path]'
             }
         }, indent=2))
         sys.exit(1)
@@ -222,14 +237,14 @@ def main():
 
     if command == 'search':
         if len(sys.argv) < 3:
-            result = {'success': False, 'error': 'Search term required'}
+            result = {'success': False, 'error_type': 'usage', 'error': 'Search term required'}
         else:
             search_term = ' '.join(sys.argv[2:])
             result = search_plugins(search_term)
 
     elif command == 'versions':
         if len(sys.argv) < 3:
-            result = {'success': False, 'error': 'Plugin ID required'}
+            result = {'success': False, 'error_type': 'usage', 'error': 'Plugin ID required'}
         else:
             plugin_id = sys.argv[2]
             result = get_plugin_versions(plugin_id)
@@ -246,11 +261,14 @@ def main():
     else:
         result = {
             'success': False,
+            'error_type': 'usage',
             'error': f'Unknown command: {command}',
             'available_commands': ['search', 'versions', 'find-files']
         }
 
     print(json.dumps(result, indent=2))
+    if not result.get('success'):
+        sys.exit(1)
 
 
 if __name__ == '__main__':

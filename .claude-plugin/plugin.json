@@ -6,5 +6,6 @@
   "author": { "name": "Alexander V. Zinin", "email": "azinin@gmail.com", "url": "https://github.com/zinin" },
   "repository": "https://github.com/zinin/build-forge",
   "license": "MIT",
-  "keywords": ["agent-skills", "build", "gradle", "maven", "android", "dependencies"]
+  "keywords": ["agent-skills", "build", "gradle", "maven", "android", "dependencies"],
+  "agents": ["./claude-agents/build-runner.md"]
 }
