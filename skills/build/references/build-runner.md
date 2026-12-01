@@ -342,7 +342,10 @@ If no specific task is mentioned and script `build` does not exist, list availab
 
 If the project contains `.vue` files and uses `vue-tsc` (check `package.json` scripts and dependencies), also run a Vue type check — after the requested build, or as the task itself when a type check is requested:
 - Prefer an existing `package.json` type-check script (`<pm> run type-check`, `<pm> run typecheck`, etc.) when defined.
-- Otherwise run `<exec> vue-tsc --noEmit` (where `<exec>` matches the detected package manager: `npx`, `pnpm exec`, `yarn`, or `bunx`), passing `--project <tsconfig-path>` only when the Vue tsconfig is not the root `tsconfig.json` (use the actual discovered path, such as `tsconfig.app.json` or `<subdir>/tsconfig.json`).
+- Otherwise run `vue-tsc` through `<exec>`, which matches the detected package manager (`npx`, `pnpm exec`, `yarn`, or `bunx`):
+  - **Solution-style tsconfig** — the root `tsconfig.json` (or `<subdir>/tsconfig.json` of an app in a subdirectory) has `references`, usually with `"files": []`: run `<exec> vue-tsc --build` (adding that `<subdir>/tsconfig.json` path for an app in a subdirectory). Build mode checks every referenced config, as the project templates' own `vue-tsc -b` scripts do, whereas `vue-tsc --noEmit` against a solution-style config checks no files and exits 0. It may write `.tsbuildinfo` incremental-state files where the configs point them (usually under `node_modules/.tmp/`).
+  - **Single tsconfig** — run `<exec> vue-tsc --noEmit` against the tsconfig whose `include`/`files` cover the `.vue` files, adding `--project <tsconfig-path>` when it is not the root `tsconfig.json` (for example `<subdir>/tsconfig.json`).
+  - **No tsconfig covers the `.vue` files** — do not run `vue-tsc`; state in the report that the Vue type check does not apply to this project (not `BUILD FAILED`).
 
 `vue-tsc` type-checks `.vue` SFC files — Vite/`tsc` skip these. Run this after UI changes to catch template type errors that the build misses.
 
