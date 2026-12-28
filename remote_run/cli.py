@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import os
 import sys
 import threading
 from pathlib import Path
 from typing import Sequence
 
 from remote_run import commands, config, here, worktree
+from remote_run.helper import FileLock
 from remote_run.timing import Timing
 
 _SAY_LOCK = threading.Lock()
@@ -22,19 +24,47 @@ def _finish(code: int) -> int:
     return code
 
 
+def _run_here_with_optional_slot(
+    lock_path: Path,
+    command: commands.Command,
+    cwd: Path,
+    *,
+    reason_if_free: str,
+    reason_if_busy: str,
+    timing: Timing,
+) -> int:
+    slot = FileLock(str(lock_path))
+    held = False
+    try:
+        held = slot.acquire(wait=0)
+    except OSError as exc:
+        _say(f"could not open local lock {lock_path}: {exc}")
+
+    try:
+        _say(f"running here: {reason_if_free if held else reason_if_busy}")
+        return here.run(command.argv, cwd, timing=timing, say=_say)
+    finally:
+        if held:
+            slot.release()
+
+
 def main(argv: Sequence[str] | None = None, *, timing: Timing = Timing()) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
 
     if "--" not in args:
-        _say("usage: remote-run -- <command> [args...]")
+        _say("usage: remote-run [--here] -- <command> [args...]")
         return _finish(2)
 
     sep = args.index("--")
     opts = args[:sep]
     cmd_argv = args[sep + 1 :]
-    if opts:
-        _say(f"unknown option: {opts[0]}")
-        return _finish(2)
+    force_here = False
+    for opt in opts:
+        if opt == "--here":
+            force_here = True
+        else:
+            _say(f"unknown option: {opt}")
+            return _finish(2)
 
     cwd = Path.cwd()
     wt = worktree.find(cwd)
@@ -57,6 +87,23 @@ def main(argv: Sequence[str] | None = None, *, timing: Timing = Timing()) -> int
         _say("running here: no config")
         return _finish(here.run(command.argv, cwd, timing=timing, say=_say))
 
+    in_exclusive = bool(os.environ.get("HERDR_REVIEW_EXCLUSIVE"))
+
+    if force_here:
+        if in_exclusive:
+            _say("running here: inside herdr-review exclusive")
+            return _finish(here.run(command.argv, cwd, timing=timing, say=_say))
+        return _finish(
+            _run_here_with_optional_slot(
+                cfg.local.lock,
+                command,
+                cwd,
+                reason_if_free="--here",
+                reason_if_busy="--here",
+                timing=timing,
+            )
+        )
+
     repo = cfg.repo_for(wt) if wt is not None else None
     if repo is None:
         _say("running here: this repository is not in the config")
@@ -67,6 +114,17 @@ def main(argv: Sequence[str] | None = None, *, timing: Timing = Timing()) -> int
         _say(f"running here: not a heavy command: {verdict.reason}")
         return _finish(here.run(command.argv, cwd, timing=timing, say=_say))
 
-    _say("running here: local slot")
-    code = here.run(command.argv, cwd, timing=timing, say=_say)
-    return _finish(code)
+    if in_exclusive:
+        _say("running here: inside herdr-review exclusive")
+        return _finish(here.run(command.argv, cwd, timing=timing, say=_say))
+
+    return _finish(
+        _run_here_with_optional_slot(
+            cfg.local.lock,
+            command,
+            cwd,
+            reason_if_free="local slot",
+            reason_if_busy="local slot is busy",
+            timing=timing,
+        )
+    )

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import fcntl
 import json
 import os
 import shutil
@@ -11,9 +13,14 @@ import tempfile
 import time
 from pathlib import Path
 from types import MappingProxyType
-from typing import Callable, Mapping, Sequence
+from typing import Callable, Iterator, Mapping, Sequence
 
 from remote_run.timing import Timing
+
+try:
+    import tomllib
+except ImportError:
+    tomllib = None  # type: ignore[assignment]
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -72,6 +79,51 @@ while True:
         pass
     time.sleep(min(0.2, remaining))
 sys.exit(exit_code)
+"""
+
+_LOCK_HOLDER_SCRIPT = """\
+#!/usr/bin/env python3
+import fcntl
+import os
+import signal
+import sys
+import time
+
+path = sys.argv[1]
+parent = os.path.dirname(path)
+if parent:
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+
+deadline = time.monotonic() + 5.0
+while True:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if time.monotonic() >= deadline:
+            os.close(fd)
+            sys.stderr.write(f"timed out locking {path}\\n")
+            sys.exit(1)
+        time.sleep(0.02)
+
+sys.stdout.write("locked\\n")
+sys.stdout.flush()
+
+
+def _stop(_signum, _frame):
+    sys.exit(0)
+
+
+signal.signal(signal.SIGTERM, _stop)
+signal.signal(signal.SIGINT, _stop)
+
+try:
+    sys.stdin.read()
+except KeyboardInterrupt:
+    pass
+finally:
+    os.close(fd)
 """
 
 _RUN_CLI_SCRIPT = """\
@@ -183,8 +235,10 @@ class Sandbox:
 
         self._calls_file = self.root / "calls"
         self._sleeper_path = self._bin_dir / "sleeper"
+        self._holder_path = self._bin_dir / "hold_lock.py"
         self._runner_path = self._bin_dir / "run_cli.py"
         self._write_executable(self._sleeper_path, _SLEEPER_SCRIPT)
+        self._write_executable(self._holder_path, _LOCK_HOLDER_SCRIPT)
         self._write_executable(self._runner_path, _RUN_CLI_SCRIPT)
 
         self._run_counter = 0
@@ -364,6 +418,95 @@ class Sandbox:
 
     def started(self) -> bool:
         return bool(self.calls())
+
+    def _lock_path(self) -> Path:
+        default = self.here / ".local" / "state" / "build-forge" / "slot.lock"
+        if tomllib is None or not self.config_path.is_file():
+            return default
+        try:
+            data = tomllib.loads(self.config_path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            return default
+        local = data.get("local")
+        if not isinstance(local, dict):
+            return default
+        raw = local.get("lock")
+        if not isinstance(raw, str) or not raw:
+            return default
+        if raw.startswith("~/"):
+            return self.here / raw[2:]
+        return Path(raw)
+
+    def slot_taken(self) -> bool:
+        path = self._lock_path()
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return False
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        finally:
+            os.close(fd)
+
+    @contextlib.contextmanager
+    def busy_here(self) -> Iterator[None]:
+        path = self._lock_path()
+        proc = subprocess.Popen(
+            [sys.executable, str(self._holder_path), str(path)],
+            cwd=self.root,
+            env=self._base_env(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self._procs.append(proc)
+        try:
+            assert proc.stdout is not None
+            ready = proc.stdout.readline().strip()
+            if ready != "locked":
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+                err = proc.stderr.read() if proc.stderr is not None else ""
+                raise RuntimeError(f"busy_here failed to acquire {path}: {ready!r} {err!r}")
+            yield
+        finally:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=2.0)
+                    except (OSError, subprocess.TimeoutExpired):
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=1.0)
+                        except OSError:
+                            pass
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            if proc in self._procs:
+                self._procs.remove(proc)
 
     def _pids_matching(self, needle: bytes, *, exact_arg: bool = False) -> list[int]:
         my_pid = os.getpid()
