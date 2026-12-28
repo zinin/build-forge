@@ -159,6 +159,20 @@ def _path_candidates(arg: str, short_value_prefixes: tuple[str, ...]) -> list[st
     return candidates
 
 
+def _stays_lexically_inside_root(value: str, real_cwd: Path, real_root: Path) -> bool:
+    if not real_cwd.is_relative_to(real_root):
+        return False
+    depth = len(real_cwd.relative_to(real_root).parts)
+    for part in PurePosixPath(value).parts:
+        if part == "..":
+            depth -= 1
+            if depth < 0:
+                return False
+        elif part not in ("", "."):
+            depth += 1
+    return True
+
+
 def _check_path_value(
     value: str,
     token: str,
@@ -172,6 +186,8 @@ def _check_path_value(
     if value.startswith("/") or value.startswith("~"):
         return f"argument {token!r} references external path {value!r}"
     has_parent = ".." in PurePosixPath(value).parts
+    if has_parent and not _stays_lexically_inside_root(value, real_cwd, real_root):
+        return f"argument {token!r} leaves the repository root"
     if has_parent or check_inside_root:
         try:
             resolved = (real_cwd / value).resolve()

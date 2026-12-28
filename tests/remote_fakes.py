@@ -236,7 +236,7 @@ class Sandbox:
         local: Mapping[str, object] = _EMPTY_CONFIG,
         machine: Mapping[str, object] = _EMPTY_CONFIG,
         repo: Mapping[str, object] = _EMPTY_CONFIG,
-        machines: Sequence[Mapping[str, object]] = (),
+        machines: Sequence[Mapping[str, object]] | None = None,
     ) -> None:
         local_cfg: dict[str, object] = {"max_load": 1000}
         local_cfg.update(local)
@@ -247,7 +247,7 @@ class Sandbox:
             "root": str(self.there / "cache"),
             "max_load": 1000,
         }
-        if machines:
+        if machines is not None:
             machine_cfgs = [{**base_machine, **entry} for entry in machines]
         else:
             machine_cfgs = [{**base_machine, **machine}]

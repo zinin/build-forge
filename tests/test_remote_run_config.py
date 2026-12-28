@@ -52,6 +52,13 @@ class ConfigTests(unittest.TestCase):
             ("local = 1", "local"),
             ('[[machine]]\nname = "a"\nssh = "h"\nroot = "~"', "root"),
             ('[[machine]]\nname = "a"\nssh = "h"\nroot = "~/"', "root"),
+            ('[[machine]]\nname = "a"\nssh = "h"\nroot = "//"', "root"),
+            ('[[machine]]\nname = "a"\nssh = "h"\nroot = "//a/.."', "root"),
+            ('[[machine]]\nname = "a"\nssh = "h"\nroot = "~///"', "root"),
+            ('[[machine]]\nname = "a"\nssh = "h"\nroot = "~//etc"', "root"),
+            ('[[machine]]\nname = "a"\nssh = "h"\nroot = "~ /cache"', "root"),
+            ('[[machine]]\nname = "a"\nssh = "h"\nroot = "~foo/cache"', "root"),
+            ('[[machine]]\nname = "a"\nssh = "h"\nroot = "~/.."', "root"),
             ('[[machine]]\nname = "a"\nssh = "h"\nroot = ""', "root"),
             ('[[machine]]\nname = "a"\nssh = "h"\nroot = "cache"', "root"),
             ('[[machine]]\nname = "a"\nssh = "h"\nroot = "~/a/.."', "root"),
@@ -62,6 +69,10 @@ class ConfigTests(unittest.TestCase):
             ('[local]\nmax_load = nan', "max_load"),
             ('[local]\nkeep_first = 1', "keep_first"),
             ('[local]\nlock = "relative.lock"', "lock"),
+            ('[local]\nlock = "//"', "lock"),
+            ('[local]\nlock = "/a/.."', "lock"),
+            ('[local]\nlock = "~/."', "lock"),
+            ('[local]\nlock = "~/a/.."', "lock"),
             ('[[machine]]\nname = "a"\nssh = "h"\nroot = "~/r"\nslots = 0', "slots"),
             ('[[machine]]\nname = "a"\nssh = "h"\nroot = "~/r"\nslots = true', "slots"),
             ('[[machine]]\nname = "a"\nssh = "h"\nroot = "~/r"\nmax_minutes = 0', "max_minutes"),
@@ -194,6 +205,11 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual([m.name for m in c2.machines], ["laptop", "far"])
         self.assertEqual(c2.machines[1].ssh, "unreachable.example")
         self.assertEqual(c2.machines[1].max_load, 0.0)
+
+        self.box.config(machines=[])
+        c3 = load(self.box.config_path)
+        assert c3 is not None
+        self.assertEqual(c3.machines, ())
 
 
 if __name__ == "__main__":

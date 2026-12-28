@@ -166,32 +166,42 @@ def _require_nonempty_str(value: object, key: str) -> str:
     return value
 
 
+def _norm_abs_posix(path: str) -> str:
+    return posixpath.normpath("/" + path.lstrip("/"))
+
+
 def _parse_local_path(value: object, key: str, *, allow_root: bool = True) -> Path:
     text = _require_nonempty_str(value, key)
     if not (text.startswith("/") or text.startswith("~")):
         raise ConfigError(f"{key}: must be an absolute path")
-    if not allow_root and text in ("~", "~/"):
-        raise ConfigError(f"{key}: must name a file, not '~'")
     expanded = Path(text).expanduser()
     if not expanded.is_absolute():
         raise ConfigError(f"{key}: must be an absolute path")
-    if not allow_root and expanded == Path("/"):
-        raise ConfigError(f"{key}: must name a file, not '/'")
+    if not allow_root:
+        norm = _norm_abs_posix(str(expanded))
+        home = _norm_abs_posix(str(Path.home()))
+        home_resolved = _norm_abs_posix(str(Path.home().resolve()))
+        if norm == "/":
+            raise ConfigError(f"{key}: must name a file, not '/'")
+        if norm in (home, home_resolved):
+            raise ConfigError(f"{key}: must name a file, not '~'")
     return expanded
 
 
 def _validate_remote_root(value: object, key: str) -> str:
     text = _require_nonempty_str(value, key)
     if text.startswith("~"):
-        if "/" not in text:
-            raise ConfigError(f"{key}: must be a subdirectory, not '~'")
-        _, rest = text.split("/", 1)
+        if not text.startswith("~/"):
+            raise ConfigError(f"{key}: must start with '~/' and name a subdirectory")
+        rest = text[2:]
+        if not rest or rest.startswith("/"):
+            raise ConfigError(f"{key}: must be a subdirectory under '~/', not {text!r}")
         norm_rest = posixpath.normpath(rest)
-        if not rest or norm_rest in ("", ".", "/") or norm_rest == ".." or norm_rest.startswith("../"):
+        if norm_rest in ("", ".", "/") or norm_rest == ".." or norm_rest.startswith("../"):
             raise ConfigError(f"{key}: must be a subdirectory under home, not '~'")
         return text
     if text.startswith("/"):
-        if posixpath.normpath(text) == "/":
+        if _norm_abs_posix(text) == "/":
             raise ConfigError(f"{key}: must be a subdirectory, not '/'")
         return text
     raise ConfigError(f"{key}: must be an absolute or '~/' path")

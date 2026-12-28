@@ -111,10 +111,16 @@ class CommandClassificationTests(unittest.TestCase):
     def test_path_may_leave_the_directory_but_not_the_root(self) -> None:
         (self.root / "app").mkdir()
         (self.root / "lib").mkdir()
+        (self.root / "sub").mkdir()
+        repo_name = self.root.name
         self.assertTrue(self.verdict("gradle", "-p ../lib build", cwd=self.root / "app").heavy)
         self.assertFalse(self.verdict("gradle", "-p ../../outside build", cwd=self.root / "app").heavy)
+        self.assertFalse(self.verdict("gradle", f"-p ../{repo_name}/sub build", cwd=self.root).heavy)
+        self.assertFalse(self.verdict("gradle", f"-p ../../{repo_name}/lib build", cwd=self.root / "app").heavy)
+        self.assertFalse(self.verdict("gradle", f"build -Pout=../{repo_name}/sub", cwd=self.root).heavy)
         self.assertTrue(self.verdict("cargo", "test -- ../lib", cwd=self.root / "app").heavy)
         self.assertFalse(self.verdict("cargo", "test -- ../../outside", cwd=self.root / "app").heavy)
+        self.assertFalse(self.verdict("cargo", f"test -- ../{repo_name}/sub", cwd=self.root).heavy)
 
     def test_member_crate_is_not_the_whole_workspace(self) -> None:
         (self.root / "Cargo.toml").write_text("[workspace]\nmembers = ['crates/a']\n", encoding="utf-8")
