@@ -32,13 +32,13 @@ def resolve(argv: Sequence[str], cwd: Path, root: Path) -> Command:
     try:
         real_root = root.resolve()
         real_prog = (cwd / prog).resolve()
+        if not real_prog.is_relative_to(real_root):
+            raise Refused(f"{prog!r} resolves outside {real_root}")
+        is_file = real_prog.is_file()
     except (OSError, RuntimeError, ValueError) as exc:
         raise Refused(f"cannot resolve {prog!r}: {exc}") from exc
 
-    if not real_prog.is_relative_to(real_root):
-        raise Refused(f"{prog!r} resolves outside {real_root}")
-
-    if not real_prog.is_file():
+    if not is_file:
         raise Refused(f"{prog!r} is not an existing file")
 
     rel = real_prog.relative_to(real_root).as_posix()

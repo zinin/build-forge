@@ -9,7 +9,11 @@ from typing import Any, Callable, Sequence
 
 from remote_run.timing import Timing
 
-_FORWARDED_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+_FORWARDED_SIGNALS = tuple(
+    sig
+    for name in ("SIGINT", "SIGTERM", "SIGHUP")
+    if (sig := getattr(signal, name, None)) is not None
+)
 
 
 def run(
@@ -24,6 +28,7 @@ def run(
         return 2
 
     received: list[int] = []
+    pending: list[int] = []
     proc: subprocess.Popen[bytes] | None = None
     previous_handlers: dict[int, Any] = {}
     is_main = threading.current_thread() is threading.main_thread()
@@ -36,9 +41,11 @@ def run(
                 pass
 
     def _handle(signum: int, _frame: Any) -> None:
-        if not received:
-            received.append(signum)
-        _forward(signum)
+        received.append(signum)
+        if proc is None:
+            pending.append(signum)
+        else:
+            _forward(signum)
 
     stop_event = threading.Event()
     ticker: threading.Thread | None = None
@@ -50,7 +57,7 @@ def run(
                 signal.signal(sig, _handle)
 
         if received:
-            return 128 + received[0]
+            return 128 + received[-1]
 
         start = time.monotonic()
         try:
@@ -62,8 +69,8 @@ def run(
             say(f"{argv[0]}: {exc.strerror or exc}")
             return 126
 
-        if received:
-            _forward(received[0])
+        while pending:
+            _forward(pending.pop(0))
 
         if timing.notice > 0:
 
@@ -76,10 +83,10 @@ def run(
             ticker.start()
 
         rc = proc.wait()
-        if received:
-            return 128 + received[0]
         if rc < 0:
             return 128 + (-rc)
+        if received:
+            return 128 + received[-1]
         return rc
     finally:
         stop_event.set()

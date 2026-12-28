@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+import importlib
 import os
 import shutil
 import signal
 import subprocess
 import unittest
+from pathlib import Path
 from unittest import mock
 
-from remote_run import commands, worktree
+from remote_run import commands, here, worktree
 from remote_run.timing import Timing
 from tests.remote_fakes import REPO_ROOT, Sandbox
 
@@ -93,6 +95,32 @@ class HereTests(unittest.TestCase):
                 self.check(self.box.finish(p), 128 + int(sig))
                 self.assertEqual(self.box.sleepers(), [])
 
+    def test_second_signal_wins_when_child_ignores_first(self) -> None:
+        ready = self.box.here / "trapping-ready"
+        got_int = self.box.here / "trapping-got-int"
+        script = self.box.write(
+            "trapping/gradlew",
+            (
+                "#!/usr/bin/env python3\n"
+                "import signal, time\n"
+                "from pathlib import Path\n"
+                f"ready = Path({str(ready)!r})\n"
+                f"got_int = Path({str(got_int)!r})\n"
+                "def _on_int(_s, _f):\n"
+                "    got_int.write_text('1')\n"
+                "signal.signal(signal.SIGINT, _on_int)\n"
+                "ready.write_text('1')\n"
+                "time.sleep(60)\n"
+            ),
+        )
+        script.chmod(0o755)
+        p = self.box.start("--", "./trapping/gradlew", "build")
+        self.box.wait_for(ready.exists)
+        p.send_signal(signal.SIGINT)
+        self.box.wait_for(got_int.exists)
+        p.terminate()
+        self.check(self.box.finish(p), 143)
+
     def test_orphan_does_not_hang_run(self) -> None:
         self.box.write("orphan", "")
         r = self.box.run("--", "./gradlew", "build")
@@ -131,6 +159,16 @@ class WorktreeAndCommandsTests(unittest.TestCase):
     def setUp(self) -> None:
         self.box = Sandbox()
         self.addCleanup(self.box.close)
+        env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "HOME": str(self.box.here),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+            },
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
 
     def test_find_inside_repo_subdir_worktree_and_outside(self) -> None:
         sub = self.box.repo / "sub" / "nested"
@@ -205,6 +243,23 @@ class WorktreeAndCommandsTests(unittest.TestCase):
         dir_gradlew.mkdir(parents=True)
         with self.assertRaises(commands.Refused):
             commands.resolve(["./dir/gradlew", "build"], self.box.repo, self.box.repo)
+
+    def test_resolve_wraps_oserror_from_is_file_as_refused(self) -> None:
+        with mock.patch.object(Path, "is_file", side_effect=PermissionError("denied")):
+            with self.assertRaises(commands.Refused):
+                commands.resolve(["./gradlew", "build"], self.box.repo, self.box.repo)
+
+    def test_here_imports_without_sighup(self) -> None:
+        saved = getattr(signal, "SIGHUP", None)
+        if saved is None:
+            self.skipTest("platform already lacks SIGHUP")
+        delattr(signal, "SIGHUP")
+        try:
+            importlib.reload(here)
+            self.assertEqual(here._FORWARDED_SIGNALS, (signal.SIGINT, signal.SIGTERM))
+        finally:
+            setattr(signal, "SIGHUP", saved)
+            importlib.reload(here)
 
 
 if __name__ == "__main__":
