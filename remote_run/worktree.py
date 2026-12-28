@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import functools
+import hashlib
 import os
+import re
 import subprocess
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePath
 from types import MappingProxyType
 from typing import Mapping, Sequence
 
 _EMPTY_ENV: Mapping[str, str] = MappingProxyType({})
+_SLUG_INVALID = re.compile(r"[^A-Za-z0-9_-]+")
 
 
 @dataclass(frozen=True)
@@ -84,3 +87,24 @@ def find(cwd: Path) -> Worktree | None:
     if len(lines) != 2:
         return None
     return Worktree(root=Path(lines[0]).resolve(), common_dir=Path(lines[1]).resolve())
+
+
+def _build_slug(raw_name: str, full_path: PurePath, fallback: str) -> str:
+    cleaned = _SLUG_INVALID.sub("-", raw_name).strip("-")
+    cleaned = cleaned[:40].rstrip("-")
+    if not cleaned:
+        cleaned = fallback
+    digest = hashlib.sha256(
+        str(full_path).encode("utf-8", errors="surrogateescape")
+    ).hexdigest()[:8]
+    return f"{cleaned}-{digest}"
+
+
+def slug(path: PurePath) -> str:
+    return _build_slug(path.name, path, fallback="tree")
+
+
+def names(worktree: Worktree) -> tuple[str, str]:
+    common = worktree.common_dir
+    repo_name = common.parent.name if common.name == ".git" else common.name
+    return (_build_slug(repo_name, common, fallback="repo"), slug(worktree.root))

@@ -1,0 +1,528 @@
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import unittest
+from pathlib import Path, PurePath
+from unittest import mock
+
+from remote_run import snapshot, worktree
+from remote_run.snapshot import Part, Snapshot, Unsupported
+from remote_run.worktree import GitError, Worktree
+from tests.remote_fakes import Sandbox
+
+
+def _read_bare_tree(box: Sandbox, bare: Path, ref: str) -> dict[str, bytes]:
+    env = box._base_env()
+    env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"})
+    proc = subprocess.run(
+        ["git", "ls-tree", "-rz", ref],
+        cwd=bare,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=True,
+    )
+    files: dict[str, bytes] = {}
+    for entry in proc.stdout.split(b"\x00"):
+        if not entry:
+            continue
+        meta, path_b = entry.split(b"\t", 1)
+        mode, obj_type, oid = meta.decode("ascii").split(" ")
+        if obj_type != "blob":
+            continue
+        blob = subprocess.run(
+            ["git", "cat-file", "blob", oid],
+            cwd=bare,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        ).stdout
+        files[os.fsdecode(path_b)] = blob
+    return files
+
+
+def _read_bare_gitlinks(box: Sandbox, bare: Path, ref: str) -> dict[str, str]:
+    env = box._base_env()
+    env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"})
+    proc = subprocess.run(
+        ["git", "ls-tree", "-rz", ref],
+        cwd=bare,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=True,
+    )
+    links: dict[str, str] = {}
+    for entry in proc.stdout.split(b"\x00"):
+        if not entry:
+            continue
+        meta, path_b = entry.split(b"\t", 1)
+        mode, obj_type, oid = meta.decode("ascii").split(" ")
+        if mode == "160000" and obj_type == "commit":
+            links[os.fsdecode(path_b)] = oid
+    return links
+
+
+def _init_sub_origin(box: Sandbox, path: Path, files: dict[str, str]) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    box.git("init", "-q", cwd=path)
+    box.git("config", "user.name", "Test", cwd=path)
+    box.git("config", "user.email", "test@example.com", cwd=path)
+    box.git("config", "commit.gpgsign", "false", cwd=path)
+    for rel, text in files.items():
+        dest = path / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(text, encoding="utf-8")
+    box.git("add", "-A", cwd=path)
+    box.git("commit", "-qm", "sub base", cwd=path)
+    return path
+
+
+class SnapshotTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.box = Sandbox()
+        self.addCleanup(self.box.close)
+        env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "HOME": str(self.box.here),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+            },
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
+        self._bare_counter = 0
+        self.store = self.box.here / "store"
+        self.bare = self._make_bare("main")
+        self.part_bares: dict[str, Path] = {"": self.bare}
+        self.other = self.box.here / "other"
+        self.other.mkdir()
+        self.box.git("init", "-q", cwd=self.other)
+        (self.other / "unrelated").write_text("x", encoding="utf-8")
+        self.box.git("add", "-A", cwd=self.other)
+        self.box.git("commit", "-qm", "other", cwd=self.other)
+
+    def _make_bare(self, name: str) -> Path:
+        self._bare_counter += 1
+        bare = self.box.there / f"{name}-{self._bare_counter}.git"
+        bare.mkdir(parents=True, exist_ok=True)
+        self.box.git("init", "--bare", "-q", str(bare), cwd=self.box.there)
+        return bare
+
+    def _bare_for(self, part_path: str) -> Path:
+        if part_path not in self.part_bares:
+            safe = re.sub(r"[^A-Za-z0-9_-]+", "_", part_path) or "root"
+            self.part_bares[part_path] = self._make_bare(safe)
+        return self.part_bares[part_path]
+
+    def take(self, *, worktree_path: Path | None = None, store: Path | None = None) -> Snapshot:
+        target = self.box.repo if worktree_path is None else worktree_path
+        wt = worktree.find(target)
+        assert wt is not None
+        return snapshot.take(wt, self.store if store is None else store)
+
+    def push_as(self, tree: str, *, worktree_path: Path | None = None, part: str = "") -> Snapshot:
+        snap = self.take(worktree_path=worktree_path)
+        for p in snap.parts:
+            snapshot.push(p, self.store, str(self._bare_for(p.path)), tree, timeout=20)
+        return snap
+
+    def sent(
+        self,
+        *,
+        worktree_path: Path | None = None,
+        part: str = "",
+        tree: str = "snap",
+    ) -> dict[str, bytes]:
+        snap = self.take(worktree_path=worktree_path)
+        for p in snap.parts:
+            snapshot.push(p, self.store, str(self._bare_for(p.path)), tree, timeout=20)
+        return _read_bare_tree(self.box, self._bare_for(part), f"refs/snapshots/{tree}")
+
+    def refs(self, bare: Path | None = None) -> list[str]:
+        target = self.bare if bare is None else bare
+        out = self.box.git("for-each-ref", "--format=%(refname)", cwd=target)
+        return sorted(line for line in out.splitlines() if line)
+
+    def state(self) -> tuple[str, str, str, str]:
+        status = self.box.git("--no-optional-locks", "status", "--porcelain")
+        index_hash = hashlib.sha256((self.box.repo / ".git" / "index").read_bytes()).hexdigest()
+        refs = self.box.git("for-each-ref")
+        objects = self.box.git("count-objects", "-v")
+        return (status, index_hash, refs, objects)
+
+    def _setup_submodules(self) -> None:
+        self.lib_origin = _init_sub_origin(self.box, self.box.there / "lib-origin", {"a": "base"})
+        self.off_origin = _init_sub_origin(self.box, self.box.there / "off-origin", {"b": "base"})
+        self.box.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(self.lib_origin), "lib")
+        self.box.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(self.off_origin), "off")
+        self.box.git("commit", "-qm", "add submodules")
+        self.box.git("submodule", "deinit", "-f", "off")
+
+        # Make an unpublished commit and a working-tree edit inside lib
+        lib = self.box.repo / "lib"
+        (lib / "a").write_text("committed", encoding="utf-8")
+        self.box.git("add", "a", cwd=lib)
+        self.box.git("commit", "-qm", "unpublished", cwd=lib)
+        (lib / "a").write_text("edited", encoding="utf-8")
+        # Enable submodule recursion in repo config to verify push never leaks to origin
+        self.box.git("config", "submodule.recurse", "true")
+        self.box.git("config", "push.recurseSubmodules", "on-demand")
+
+    # --- 8 required tests from the brief ---
+
+    def test_bytes_arrive_as_they_are(self) -> None:
+        self.box.write(".gitattributes", "* text=auto\n*.bat text eol=crlf\n")
+        self.box.write("hidden", "old")
+        self.box.write("gone", "x")
+        self.box.write(".gitignore", "build/\n*.local\n")
+        self.box.git("add", "-A")
+        self.box.git("commit", "-qm", "base")
+        self.box.git("update-index", "--assume-unchanged", "hidden")
+        self.box.write("hidden", "new")
+        self.box.write("crlf.txt", "a\r\nb\r\n")
+        self.box.write("lf.bat", "a\n")
+        self.box.write("Папка с пробелом/файл.txt", "й")
+        self.box.write("forced.local", "f")
+        self.box.git("add", "-f", "forced.local")
+        self.box.write("secret.local", "s")
+        self.box.write("build/cache", "c")
+        (self.box.repo / "gone").unlink()
+
+        files = self.sent()
+        self.assertEqual(
+            (
+                files["hidden"],
+                files["crlf.txt"],
+                files["lf.bat"],
+                files["Папка с пробелом/файл.txt"],
+                files["forced.local"],
+            ),
+            (b"new", b"a\r\nb\r\n", b"a\n", "й".encode("utf-8"), b"f"),
+        )
+        self.assertTrue({"gone", "secret.local", "build/cache"}.isdisjoint(files))
+
+    def test_nothing_changes_here(self) -> None:
+        self.box.write("new", "1")
+        before = self.state()
+        self.sent()
+        self.assertEqual(self.state(), before)
+
+    def test_linked_worktree_sends_its_own_files(self) -> None:
+        wt_path = self.box.here / "wt"
+        self.box.git("worktree", "add", "-q", str(wt_path))
+        (wt_path / "only-there").write_text("1", encoding="utf-8")
+        self.assertIn("only-there", self.sent(worktree_path=wt_path))
+        self.assertNotIn("only-there", self.sent())
+
+    def test_clean_tree_sends_head(self) -> None:
+        snap = self.take()
+        head = self.box.git("rev-parse", "HEAD").strip()
+        self.assertEqual(snap.parts[0].commit, head)
+        self.assertEqual(snap.parts[0].head, head)
+        # Pushing a clean snapshot with an empty store objects dir must also work
+        files = self.sent()
+        self.assertIn("gradlew", files)
+
+    def test_submodules(self) -> None:
+        self._setup_submodules()
+        snap = self.take()
+        self.assertEqual(([p.path for p in snap.parts], snap.absent), (["", "lib"], ("off",)))
+        self.assertEqual(self.sent(part="lib")["a"], b"edited")
+        # Parent snapshot must point its lib gitlink to lib's snapshot commit
+        links = _read_bare_gitlinks(self.box, self._bare_for(""), "refs/snapshots/snap")
+        self.assertEqual(links["lib"], snap.parts[1].commit)
+        self.assertNotIn("unpublished", self.box.git("log", "--all", "--format=%s", cwd=self.lib_origin))
+
+    def test_what_stays_here(self) -> None:
+        def lfs_attribute(box: Sandbox) -> Path:
+            box.write(".gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n")
+            box.write("data.bin", b"binary")
+            return box.repo
+
+        def sparse_checkout(box: Sandbox) -> Path:
+            box.git("sparse-checkout", "init")
+            return box.repo
+
+        def no_commits(box: Sandbox) -> Path:
+            empty_repo = box.here / "empty-repo"
+            empty_repo.mkdir()
+            box.git("init", "-q", cwd=empty_repo)
+            return empty_repo
+
+        def embedded_repository(box: Sandbox) -> Path:
+            emb = box.repo / "embedded-sub"
+            emb.mkdir()
+            box.git("init", "-q", cwd=emb)
+            (emb / "f").write_text("1", encoding="utf-8")
+            box.git("add", "-A", cwd=emb)
+            box.git("commit", "-qm", "emb", cwd=emb)
+            return box.repo
+
+        def big_dump(box: Sandbox) -> Path:
+            box.write("small.txt", "tiny")
+            dump = box.repo / "java_pid1.hprof"
+            with open(dump, "wb") as fh:
+                fh.truncate(256 * 1024 * 1024 + 1)
+            return box.repo
+
+        for prepare, word in (
+            (lfs_attribute, "filter"),
+            (sparse_checkout, "sparse"),
+            (no_commits, "commit"),
+            (embedded_repository, "embedded"),
+            (big_dump, "java_pid1.hprof"),
+        ):
+            with self.subTest(word=word), Sandbox() as box:
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "HOME": str(box.here),
+                        "GIT_CONFIG_NOSYSTEM": "1",
+                        "GIT_CONFIG_GLOBAL": "/dev/null",
+                    },
+                ):
+                    target = prepare(box)
+                    wt = worktree.find(target)
+                    assert wt is not None
+                    store = box.here / "store"
+                    with self.assertRaisesRegex(Unsupported, word):
+                        snapshot.take(wt, store)
+                    self.assertFalse(store.exists())
+
+    def test_environment_of_a_git_hook_does_not_leak(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            GIT_DIR=str(self.other / ".git"),
+            GIT_INDEX_FILE=str(self.other / ".git" / "index"),
+        ):
+            self.assertIn("gradlew", self.sent())
+
+    def test_push_drops_removed_tags_and_keeps_other_snapshots(self) -> None:
+        self.push_as("one")
+        self.assertEqual(self.refs(), ["refs/snapshots/one", "refs/tags/v1"])
+        self.box.git("tag", "-d", "v1")
+        self.push_as("two")
+        self.assertEqual(self.refs(), ["refs/snapshots/one", "refs/snapshots/two"])
+
+    # --- Additional edge-case tests ---
+
+    def test_slug_and_names_format_and_worktree_sharing(self) -> None:
+        slug_re = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]*-[0-9a-f]{8}$")
+
+        samples = [
+            PurePath("/opt/github/zinin/build-forge"),
+            PurePath("/home/user/Проект"),
+            PurePath("/home/user/---"),
+            PurePath("/home/user/-leading-dash"),
+            PurePath("/home/user/My Project (v2.1)"),
+            PurePath("/home/user/" + "a" * 60),
+            PurePath("/home/user/" + "a" * 39 + " bbb"),
+            PurePath("/"),
+        ]
+        for path in samples:
+            with self.subTest(path=str(path)):
+                s = worktree.slug(path)
+                self.assertRegex(s, slug_re)
+                name_part, digest = s.rsplit("-", 1)
+                self.assertLessEqual(len(name_part), 40)
+                expected_digest = hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:8]
+                self.assertEqual(digest, expected_digest)
+
+        # Same basename in different parents must produce distinct slugs
+        self.assertNotEqual(worktree.slug(PurePath("/a/repo")), worktree.slug(PurePath("/b/repo")))
+
+        # Linked worktree shares repository_slug with main worktree and has distinct worktree_slug
+        wt_path = self.box.here / "linked-wt"
+        self.box.git("worktree", "add", "-q", str(wt_path))
+        wt_main = worktree.find(self.box.repo)
+        wt_linked = worktree.find(wt_path)
+        assert wt_main is not None and wt_linked is not None
+        repo_main, tree_main = worktree.names(wt_main)
+        repo_linked, tree_linked = worktree.names(wt_linked)
+        self.assertEqual(repo_main, repo_linked)
+        self.assertNotEqual(tree_main, tree_linked)
+        self.assertTrue(repo_main.startswith("repo-"))
+        self.assertTrue(tree_linked.startswith("linked-wt-"))
+        self.assertEqual(tree_main, worktree.slug(wt_main.root))
+        self.assertEqual(tree_linked, worktree.slug(wt_linked.root))
+
+        # Non-.git common_dir uses common_dir.name
+        bare_wt = Worktree(root=Path("/tmp/wt"), common_dir=Path("/tmp/bare-repo.git"))
+        bare_repo_slug, bare_tree_slug = worktree.names(bare_wt)
+        self.assertRegex(bare_repo_slug, slug_re)
+        self.assertTrue(bare_repo_slug.startswith("bare-repo-git-"))
+        self.assertEqual(bare_tree_slug, worktree.slug(Path("/tmp/wt")))
+
+        # Pure Cyrillic repo directory falls back cleanly without leading dash
+        cyr_wt = Worktree(root=Path("/tmp/Проект"), common_dir=Path("/tmp/Проект/.git"))
+        cyr_repo, cyr_tree = worktree.names(cyr_wt)
+        self.assertRegex(cyr_repo, slug_re)
+        self.assertRegex(cyr_tree, slug_re)
+
+    def test_nested_submodules_order_and_absent(self) -> None:
+        b_orig = _init_sub_origin(self.box, self.box.there / "b-origin", {"leaf.txt": "orig"})
+        off_orig = _init_sub_origin(self.box, self.box.there / "a-off-origin", {"x": "1"})
+        a_orig = _init_sub_origin(self.box, self.box.there / "a-origin", {"mid.txt": "mid"})
+        self.box.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(b_orig), "b", cwd=a_orig)
+        self.box.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(off_orig), "off", cwd=a_orig)
+        self.box.git("commit", "-qm", "add nested subs", cwd=a_orig)
+
+        self.box.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(a_orig), "a")
+        self.box.git("-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive", "a")
+        self.box.git("commit", "-qm", "add a")
+        self.box.git("submodule", "deinit", "-f", "off", cwd=self.box.repo / "a")
+
+        # Clean tree with clean initialized nested submodules reuses HEAD in all parts
+        clean_snap = self.take()
+        self.assertEqual(([p.path for p in clean_snap.parts], clean_snap.absent), (["", "a", "a/b"], ("a/off",)))
+        for p in clean_snap.parts:
+            self.assertEqual(p.commit, p.head)
+
+        # Dirtying leaf propagates new snapshot commits upward to a and root
+        (self.box.repo / "a" / "b" / "leaf.txt").write_text("changed leaf", encoding="utf-8")
+        dirty_snap = self.take()
+        self.assertEqual(([p.path for p in dirty_snap.parts], dirty_snap.absent), (["", "a", "a/b"], ("a/off",)))
+        for p in dirty_snap.parts:
+            self.assertNotEqual(p.commit, p.head)
+
+        files_leaf = self.sent(part="a/b")
+        self.assertEqual(files_leaf["leaf.txt"], b"changed leaf")
+        root_links = _read_bare_gitlinks(self.box, self._bare_for(""), "refs/snapshots/snap")
+        a_links = _read_bare_gitlinks(self.box, self._bare_for("a"), "refs/snapshots/snap")
+        self.assertEqual(root_links["a"], dirty_snap.parts[1].commit)
+        self.assertEqual(a_links["b"], dirty_snap.parts[2].commit)
+
+    def test_rejections_inside_submodule_unborn_embedded_and_ignored_embedded(self) -> None:
+        # Ignored embedded repo inside build/ must NOT trigger rejection
+        ignored_emb = self.box.repo / "build" / "dep-repo"
+        ignored_emb.mkdir(parents=True)
+        self.box.git("init", "-q", cwd=ignored_emb)
+        (ignored_emb / "x").write_text("1", encoding="utf-8")
+        self.assertIn("gradlew", self.sent())
+
+        # Unborn (no commits) embedded repo must be rejected before add -A
+        with Sandbox() as box, mock.patch.dict(
+            os.environ,
+            {"HOME": str(box.here), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"},
+        ):
+            unborn = box.repo / "unborn-emb"
+            unborn.mkdir()
+            box.git("init", "-q", cwd=unborn)
+            (unborn / "file").write_text("1", encoding="utf-8")
+            wt = worktree.find(box.repo)
+            assert wt is not None
+            with self.assertRaisesRegex(Unsupported, "embedded"):
+                snapshot.take(wt, box.here / "store")
+
+        # Content filter inside an initialized submodule must be rejected
+        with Sandbox() as box, mock.patch.dict(
+            os.environ,
+            {"HOME": str(box.here), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"},
+        ):
+            sub_orig = _init_sub_origin(box, box.there / "sub-orig", {"a.txt": "1"})
+            box.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub_orig), "sub")
+            box.git("commit", "-qm", "add sub")
+            (box.repo / "sub" / ".gitattributes").write_text("*.dat filter=lfs\n", encoding="utf-8")
+            (box.repo / "sub" / "blob.dat").write_bytes(b"data")
+            wt = worktree.find(box.repo)
+            assert wt is not None
+            with self.assertRaisesRegex(Unsupported, "filter"):
+                snapshot.take(wt, box.here / "store")
+
+        # Exact limit passes; limit + 1 fails naming the largest untracked file
+        with Sandbox() as box, mock.patch.dict(
+            os.environ,
+            {"HOME": str(box.here), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"},
+        ):
+            box.write("small.bin", b"a" * 300)
+            box.write("largest.bin", b"b" * 724)
+            wt = worktree.find(box.repo)
+            assert wt is not None
+            with mock.patch.object(snapshot, "_MAX_UNTRACKED_BYTES", 1024):
+                snap = snapshot.take(wt, box.here / "store")
+                self.assertEqual(len(snap.parts), 1)
+                box.write("extra.bin", b"c")
+                with self.assertRaisesRegex(Unsupported, "largest.bin"):
+                    snapshot.take(wt, box.here / "store")
+
+    def test_file_dir_transitions_forced_edit_and_unconfigured_git_user(self) -> None:
+        self.box.write("file_to_dir", "old")
+        self.box.write("dir_to_file/inner", "in")
+        self.box.write(".gitignore", "build/\n*.local\n")
+        self.box.git("add", "-A")
+        self.box.git("commit", "-qm", "setup")
+
+        # Replace tracked file with directory, and tracked directory with file
+        (self.box.repo / "file_to_dir").unlink()
+        self.box.write("file_to_dir/child", "child-data")
+        shutil.rmtree(self.box.repo / "dir_to_file")
+        self.box.write("dir_to_file", "now-file")
+
+        # Force-add an ignored file, then edit it after staging
+        self.box.write("forced.local", "v1")
+        self.box.git("add", "-f", "forced.local")
+        self.box.write("forced.local", "v2")
+
+        # Remove local user.name/user.email to verify commit-tree sets author/committer itself
+        self.box.git("config", "--unset", "user.name")
+        self.box.git("config", "--unset", "user.email")
+
+        files = self.sent()
+        self.assertEqual(files["file_to_dir/child"], b"child-data")
+        self.assertEqual(files["dir_to_file"], b"now-file")
+        self.assertEqual(files["forced.local"], b"v2")
+        self.assertNotIn("file_to_dir", files)
+        self.assertNotIn("dir_to_file/inner", files)
+
+    def test_push_uses_ssh_command_and_raises_git_error_on_failure(self) -> None:
+        # Fake ssh that records its argv and executes the remote command locally
+        marker_file = self.box.here / "ssh-called"
+        fake_ssh = self.box.here / "fake_ssh.py"
+        fake_ssh.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, subprocess, sys\n"
+            f"with open({str(marker_file)!r}, 'w', encoding='utf-8') as f:\n"
+            "    f.write('\\n'.join(sys.argv[1:]))\n"
+            "# argv: ['--custom-opt', 'host', remote_cmd]\n"
+            "remote_cmd = sys.argv[-1]\n"
+            "sys.exit(subprocess.call(['sh', '-c', remote_cmd]))\n",
+            encoding="utf-8",
+        )
+        fake_ssh.chmod(0o755)
+
+        self.box.write("via-ssh.txt", "ok")
+        snap = self.take()
+        snapshot.push(
+            snap.parts[0],
+            self.store,
+            f"ssh://fakehost{self.bare}",
+            "via-ssh",
+            ssh=(sys.executable, str(fake_ssh), "--custom-opt"),
+            timeout=20,
+        )
+        self.assertTrue(marker_file.exists())
+        recorded = marker_file.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(recorded[0], "--custom-opt")
+        self.assertEqual(recorded[1], "fakehost")
+        files = _read_bare_tree(self.box, self.bare, "refs/snapshots/via-ssh")
+        self.assertEqual(files["via-ssh.txt"], b"ok")
+
+        # Failure raises GitError (bad url and non-worktree source)
+        with self.assertRaises(GitError):
+            snapshot.push(snap.parts[0], self.store, str(self.box.there / "no-such-bare.git"), "bad", timeout=10)
+        bogus = Part(path="", commit=snap.parts[0].commit, head=snap.parts[0].head, source=self.box.here)
+        with self.assertRaises(GitError):
+            snapshot.push(bogus, self.store, str(self.bare), "bad", timeout=10)
+
+
+if __name__ == "__main__":
+    unittest.main()
