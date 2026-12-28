@@ -129,7 +129,7 @@ class SnapshotTests(unittest.TestCase):
         assert wt is not None
         return snapshot.take(wt, self.store if store is None else store)
 
-    def push_as(self, tree: str, *, worktree_path: Path | None = None, part: str = "") -> Snapshot:
+    def push_as(self, tree: str, *, worktree_path: Path | None = None) -> Snapshot:
         snap = self.take(worktree_path=worktree_path)
         for p in snap.parts:
             snapshot.push(p, self.store, str(self._bare_for(p.path)), tree, timeout=20)
@@ -187,6 +187,7 @@ class SnapshotTests(unittest.TestCase):
         self.box.git("add", "-A")
         self.box.git("commit", "-qm", "base")
         self.box.git("update-index", "--assume-unchanged", "hidden")
+        self.box.git("config", "core.autocrlf", "true")
         self.box.write("hidden", "new")
         self.box.write("crlf.txt", "a\r\nb\r\n")
         self.box.write("lf.bat", "a\n")
@@ -237,9 +238,10 @@ class SnapshotTests(unittest.TestCase):
         snap = self.take()
         self.assertEqual(([p.path for p in snap.parts], snap.absent), (["", "lib"], ("off",)))
         self.assertEqual(self.sent(part="lib")["a"], b"edited")
-        # Parent snapshot must point its lib gitlink to lib's snapshot commit
+        # Parent snapshot must point its lib gitlink to lib's pushed snapshot commit
         links = _read_bare_gitlinks(self.box, self._bare_for(""), "refs/snapshots/snap")
-        self.assertEqual(links["lib"], snap.parts[1].commit)
+        pushed_lib = self.box.git("rev-parse", "refs/snapshots/snap", cwd=self._bare_for("lib")).strip()
+        self.assertEqual(links["lib"], pushed_lib)
         self.assertNotIn("unpublished", self.box.git("log", "--all", "--format=%s", cwd=self.lib_origin))
 
     def test_what_stays_here(self) -> None:
@@ -319,7 +321,7 @@ class SnapshotTests(unittest.TestCase):
         slug_re = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]*-[0-9a-f]{8}$")
 
         samples = [
-            PurePath("/opt/github/zinin/build-forge"),
+            PurePath("/work/projects/sample-app"),
             PurePath("/home/user/Проект"),
             PurePath("/home/user/---"),
             PurePath("/home/user/-leading-dash"),
@@ -398,8 +400,10 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(files_leaf["leaf.txt"], b"changed leaf")
         root_links = _read_bare_gitlinks(self.box, self._bare_for(""), "refs/snapshots/snap")
         a_links = _read_bare_gitlinks(self.box, self._bare_for("a"), "refs/snapshots/snap")
-        self.assertEqual(root_links["a"], dirty_snap.parts[1].commit)
-        self.assertEqual(a_links["b"], dirty_snap.parts[2].commit)
+        pushed_a = self.box.git("rev-parse", "refs/snapshots/snap", cwd=self._bare_for("a")).strip()
+        pushed_ab = self.box.git("rev-parse", "refs/snapshots/snap", cwd=self._bare_for("a/b")).strip()
+        self.assertEqual(root_links["a"], pushed_a)
+        self.assertEqual(a_links["b"], pushed_ab)
 
     def test_rejections_inside_submodule_unborn_embedded_and_ignored_embedded(self) -> None:
         # Ignored embedded repo inside build/ must NOT trigger rejection
@@ -522,6 +526,11 @@ class SnapshotTests(unittest.TestCase):
         bogus = Part(path="", commit=snap.parts[0].commit, head=snap.parts[0].head, source=self.box.here)
         with self.assertRaises(GitError):
             snapshot.push(bogus, self.store, str(self.bare), "bad", timeout=10)
+
+    def test_push_ignores_push_gpgsign_config(self) -> None:
+        self.box.git("config", "push.gpgSign", "true")
+        self.box.write("signed-cfg.txt", "ok")
+        self.assertEqual(self.sent()["signed-cfg.txt"], b"ok")
 
 
 if __name__ == "__main__":
