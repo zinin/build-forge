@@ -1,0 +1,361 @@
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from types import MappingProxyType
+from typing import Callable, Mapping
+
+from remote_run.timing import Timing
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+FAST = Timing(probe=2, heartbeat=0.2, silence=1.5, transfer=20, stop_wait=3)
+
+_EMPTY_ENV: Mapping[str, str] = MappingProxyType({})
+
+_SLEEPER_SCRIPT = """\
+#!/usr/bin/env python3
+import sys
+import time
+
+duration = float(sys.argv[1]) if len(sys.argv) > 1 else 60.0
+exit_code = int(sys.argv[2]) if len(sys.argv) > 2 else 0
+deadline = time.monotonic() + duration
+while True:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        break
+    try:
+        sys.stdout.write("tick\\n")
+        sys.stdout.flush()
+    except BrokenPipeError:
+        pass
+    time.sleep(min(0.2, remaining))
+sys.exit(exit_code)
+"""
+
+_RUN_CLI_SCRIPT = """\
+#!/usr/bin/env python3
+import json
+import sys
+
+from remote_run.cli import main
+from remote_run.timing import Timing
+
+payload = json.loads(sys.argv[1])
+timing = Timing(**payload["timing"])
+argv = payload["argv"]
+sys.exit(main(argv, timing=timing))
+"""
+
+_GRADLEW_TEMPLATE = """\
+#!/usr/bin/env python3
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+CALLS_FILE = {calls_file!r}
+SLEEPER = {sleeper!r}
+
+root = Path(__file__).resolve().parent
+cwd = os.getcwd()
+
+sys.stdout.write(f"args: {{' '.join(sys.argv[1:])}}\\n")
+sys.stdout.write(f"cwd: {{cwd}}\\n")
+if (root / "print-env").exists():
+    for key, value in sorted(os.environ.items()):
+        sys.stdout.write(f"{{key}}={{value}}\\n")
+sys.stdout.flush()
+
+sys.stderr.write("note\\n")
+sys.stderr.flush()
+
+marker = root / "marker"
+if marker.exists():
+    data = marker.read_bytes()
+    for rel in ("build/reports/tests/index.html", "build/test-results/test/TEST-a.xml"):
+        dest = root / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+
+if (root / "orphan").exists():
+    subprocess.Popen(
+        [sys.executable, SLEEPER, "60"],
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+
+with open(CALLS_FILE, "a", encoding="utf-8") as fh:
+    fh.write(cwd + "\\n")
+    fh.flush()
+
+exit_code = 0
+exit_file = root / "exit-code"
+if exit_file.exists():
+    raw = exit_file.read_text(encoding="utf-8").strip()
+    if raw:
+        exit_code = int(raw)
+
+slow_file = root / "slow"
+if slow_file.exists():
+    duration = slow_file.read_text(encoding="utf-8").strip() or "1"
+    os.execv(sys.executable, [sys.executable, SLEEPER, duration, str(exit_code)])
+
+sys.exit(exit_code)
+"""
+
+
+def _minimal_path(extra: tuple[Path, ...] = ()) -> str:
+    parts: list[str] = []
+    for entry in extra:
+        text = str(entry)
+        if text not in parts:
+            parts.append(text)
+    for candidate in (
+        Path(sys.executable).resolve().parent,
+        Path(shutil.which("git") or "/usr/bin/git").resolve().parent,
+        Path("/usr/local/bin"),
+        Path("/usr/bin"),
+        Path("/bin"),
+    ):
+        text = str(candidate)
+        if text not in parts:
+            parts.append(text)
+    return os.pathsep.join(parts)
+
+
+class Sandbox:
+    def __init__(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="remote-run-test-")
+        self.root = Path(self._tmp.name).resolve()
+        self.here = self.root / "here"
+        self.there = self.root / "there"
+        self.repo = self.here / "repo"
+        self.config_path = self.here / ".config" / "build-forge" / "remote.toml"
+
+        self._bin_dir = self.root / "bin"
+        self._runs_dir = self.root / "runs"
+        self._tmp_dir = self.root / "tmp"
+        for directory in (self.here, self.there, self.repo, self._bin_dir, self._runs_dir, self._tmp_dir):
+            directory.mkdir(parents=True, exist_ok=True)
+
+        self._calls_file = self.root / "calls"
+        self._sleeper_path = self._bin_dir / "sleeper"
+        self._runner_path = self._bin_dir / "run_cli.py"
+        self._write_executable(self._sleeper_path, _SLEEPER_SCRIPT)
+        self._write_executable(self._runner_path, _RUN_CLI_SCRIPT)
+
+        self._run_counter = 0
+        self._procs: list[subprocess.Popen[str]] = []
+        self._run_files: dict[subprocess.Popen[str], tuple[Path, Path]] = {}
+
+        self._init_repo()
+
+    def _write_executable(self, path: Path, text: str) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.encode("utf-8"))
+        path.chmod(0o755)
+        return path
+
+    def _init_repo(self) -> None:
+        self.git("init", "-q", cwd=self.repo)
+        self.git("config", "user.name", "Test", cwd=self.repo)
+        self.git("config", "user.email", "test@example.com", cwd=self.repo)
+        self.git("config", "commit.gpgsign", "false", cwd=self.repo)
+        self.write(".gitignore", "build/\n")
+        gradlew = _GRADLEW_TEMPLATE.format(
+            calls_file=str(self._calls_file),
+            sleeper=str(self._sleeper_path),
+        )
+        self._write_executable(self.repo / "gradlew", gradlew)
+        self.git("add", ".gitignore", "gradlew", cwd=self.repo)
+        self.git("commit", "-qm", "initial", cwd=self.repo)
+        self.git("tag", "v1", cwd=self.repo)
+
+    def _base_env(self) -> dict[str, str]:
+        return {
+            "HOME": str(self.here),
+            "PATH": _minimal_path((self.here / "bin",)),
+            "PYTHONPATH": str(REPO_ROOT),
+            "LANG": "C.UTF-8",
+            "TMPDIR": str(self._tmp_dir),
+        }
+
+    def write(self, name: str, text: str | bytes) -> Path:
+        path = self.repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = text if isinstance(text, bytes) else text.encode("utf-8")
+        path.write_bytes(data)
+        return path
+
+    def git(self, *args: str, cwd: Path | None = None) -> str:
+        env = self._base_env()
+        env.update(
+            {
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+        )
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=self.repo if cwd is None else Path(cwd),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"git {' '.join(args)} failed ({proc.returncode}): {err}")
+        return proc.stdout.decode("utf-8", errors="replace")
+
+    def start(
+        self,
+        *args: str,
+        cwd: Path | None = None,
+        env: Mapping[str, str] = _EMPTY_ENV,
+        stdin: str = "",
+        timing: Timing = FAST,
+    ) -> subprocess.Popen[str]:
+        self._run_counter += 1
+        prefix = self._runs_dir / f"run-{self._run_counter}"
+        in_path = prefix.with_suffix(".in")
+        out_path = prefix.with_suffix(".out")
+        err_path = prefix.with_suffix(".err")
+        in_path.write_bytes(stdin.encode("utf-8"))
+
+        child_env = self._base_env()
+        child_env.update(env)
+
+        payload = json.dumps({"argv": list(args), "timing": dataclasses.asdict(timing)})
+        with open(in_path, "rb") as in_fh, open(out_path, "wb") as out_fh, open(err_path, "wb") as err_fh:
+            proc = subprocess.Popen(
+                [sys.executable, str(self._runner_path), payload],
+                cwd=self.repo if cwd is None else Path(cwd),
+                env=child_env,
+                stdin=in_fh,
+                stdout=out_fh,
+                stderr=err_fh,
+                text=True,
+            )
+        self._procs.append(proc)
+        self._run_files[proc] = (out_path, err_path)
+        return proc
+
+    def finish(self, p: subprocess.Popen[str], sec: float = 15) -> subprocess.CompletedProcess[str]:
+        code = p.wait(timeout=sec)
+        out_path, err_path = self._run_files[p]
+        stdout = out_path.read_text(encoding="utf-8", errors="replace")
+        stderr = err_path.read_text(encoding="utf-8", errors="replace")
+        return subprocess.CompletedProcess(p.args, code, stdout, stderr)
+
+    def run(
+        self,
+        *args: str,
+        cwd: Path | None = None,
+        env: Mapping[str, str] = _EMPTY_ENV,
+        stdin: str = "",
+        timing: Timing = FAST,
+    ) -> subprocess.CompletedProcess[str]:
+        proc = self.start(*args, cwd=cwd, env=env, stdin=stdin, timing=timing)
+        return self.finish(proc)
+
+    def wait_for(self, check: Callable[[], object], sec: float = 10) -> None:
+        deadline = time.monotonic() + sec
+        while True:
+            if check():
+                return
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"condition not met within {sec}s")
+            time.sleep(0.02)
+
+    def calls(self) -> list[str]:
+        if not self._calls_file.exists():
+            return []
+        return [line for line in self._calls_file.read_text(encoding="utf-8").splitlines() if line]
+
+    def started(self) -> bool:
+        return bool(self.calls())
+
+    def _pids_matching(self, needle: bytes, *, exact_arg: bool = False) -> list[int]:
+        my_pid = os.getpid()
+        found: list[int] = []
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            return []
+        for entry in entries:
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            if pid == my_pid:
+                continue
+            try:
+                raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+            except OSError:
+                continue
+            if not raw:
+                continue
+            if exact_arg:
+                if needle in raw.split(b"\x00"):
+                    found.append(pid)
+            else:
+                if needle in raw:
+                    found.append(pid)
+        found.sort()
+        return found
+
+    def sleepers(self) -> list[int]:
+        return self._pids_matching(str(self._sleeper_path).encode("utf-8"), exact_arg=True)
+
+    def close(self) -> None:
+        for proc in self._procs:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+        deadline = time.monotonic() + 2.0
+        for proc in self._procs:
+            remaining = max(0.0, deadline - time.monotonic())
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+                    except OSError:
+                        pass
+        self._procs.clear()
+
+        marker = str(self.root).encode("utf-8")
+        for pid in self._pids_matching(marker):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        end = time.monotonic() + 2.0
+        while self._pids_matching(marker) and time.monotonic() < end:
+            time.sleep(0.02)
+
+        self._tmp.cleanup()
+
+    def __enter__(self) -> Sandbox:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
