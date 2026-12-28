@@ -1,0 +1,30 @@
+[local]
+keep_first = true  # first heavy run stays here; false offloads all of them
+max_load = 0.75    # 1-minute load per CPU thread above which the local slot is not granted
+lock = "~/.local/state/herdr-review/runs/exclusive.lock"  # shared queue; omit for a private lock
+
+[[machine]]        # listed in order of preference
+name = "laptop"
+ssh = "laptop.example"      # host name or alias from ~/.ssh/config
+root = "~/.cache/build-forge/remote"
+slots = 1
+max_load = 0.5
+min_free_memory_gib = 16
+min_free_disk_gib = 100
+max_minutes = 60
+env = {}
+
+[[repo]]
+path = "/path/to/jvm-project"
+gradle = ["build", "check", "test", "integrationTest"]
+gradle_with = ["checkLicense", "ktlintCheck"]
+local_if = ['-P\w+Write=true']
+reports = ["**/build/reports", "**/build/test-results"]
+keep = ["build", ".gradle", ".kotlin"]
+pass_env = []
+
+[[repo]]
+path = "/path/to/rust-project"
+cargo = ["test", "clippy"]
+keep = ["target"]
+before = ["python3", "scripts/clean-target.py"]

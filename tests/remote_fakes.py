@@ -11,7 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 from types import MappingProxyType
-from typing import Callable, Mapping
+from typing import Callable, Mapping, Sequence
 
 from remote_run.timing import Timing
 
@@ -20,6 +20,38 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 FAST = Timing(probe=2, heartbeat=0.2, silence=1.5, transfer=20, stop_wait=3)
 
 _EMPTY_ENV: Mapping[str, str] = MappingProxyType({})
+_EMPTY_CONFIG: Mapping[str, object] = MappingProxyType({})
+
+
+def _toml_key(key: str) -> str:
+    if key and all(ch.isalnum() or ch in ("_", "-") for ch in key):
+        return key
+    return json.dumps(key)
+
+
+def _toml_value(value: object) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, Path):
+        return json.dumps(str(value))
+    if isinstance(value, str):
+        return json.dumps(value)
+    if isinstance(value, Mapping):
+        items = ", ".join(f"{_toml_key(str(k))} = {_toml_value(v)}" for k, v in value.items())
+        return "{" + items + "}"
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_toml_value(item) for item in value) + "]"
+    raise TypeError(f"unsupported TOML value: {value!r}")
+
+
+def _toml_table(header: str, data: Mapping[str, object]) -> list[str]:
+    lines = [header]
+    for key, value in data.items():
+        lines.append(f"{_toml_key(str(key))} = {_toml_value(value)}")
+    lines.append("")
+    return lines
 
 _SLEEPER_SCRIPT = """\
 #!/usr/bin/env python3
@@ -197,6 +229,49 @@ class Sandbox:
         data = text if isinstance(text, bytes) else text.encode("utf-8")
         path.write_bytes(data)
         return path
+
+    def config(
+        self,
+        *,
+        local: Mapping[str, object] = _EMPTY_CONFIG,
+        machine: Mapping[str, object] = _EMPTY_CONFIG,
+        repo: Mapping[str, object] = _EMPTY_CONFIG,
+        machines: Sequence[Mapping[str, object]] = (),
+    ) -> None:
+        local_cfg: dict[str, object] = {"max_load": 1000}
+        local_cfg.update(local)
+
+        base_machine: dict[str, object] = {
+            "name": "laptop",
+            "ssh": "laptop.example",
+            "root": str(self.there / "cache"),
+            "max_load": 1000,
+        }
+        if machines:
+            machine_cfgs = [{**base_machine, **entry} for entry in machines]
+        else:
+            machine_cfgs = [{**base_machine, **machine}]
+
+        repo_cfg: dict[str, object] = {
+            "path": str(self.repo),
+            "gradle": ["build", "check", "test", "integrationTest"],
+            "gradle_with": ["checkLicense", "ktlintCheck"],
+            "cargo": ["test", "clippy"],
+            "local_if": [r"-P\w+Write=true"],
+            "reports": ["**/build/reports", "**/build/test-results"],
+            "keep": ["build", ".gradle", ".kotlin", "target"],
+            "pass_env": [],
+        }
+        repo_cfg.update(repo)
+
+        lines: list[str] = []
+        lines.extend(_toml_table("[local]", local_cfg))
+        for entry in machine_cfgs:
+            lines.extend(_toml_table("[[machine]]", entry))
+        lines.extend(_toml_table("[[repo]]", repo_cfg))
+
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text("\n".join(lines), encoding="utf-8")
 
     def git(self, *args: str, cwd: Path | None = None) -> str:
         env = self._base_env()

@@ -5,7 +5,7 @@ import threading
 from pathlib import Path
 from typing import Sequence
 
-from remote_run import commands, here, worktree
+from remote_run import commands, config, here, worktree
 from remote_run.timing import Timing
 
 _SAY_LOCK = threading.Lock()
@@ -46,6 +46,27 @@ def main(argv: Sequence[str] | None = None, *, timing: Timing = Timing()) -> int
         _say(f"refused: {exc}")
         return _finish(2)
 
-    _say("running here: no config")
+    try:
+        cfg = config.load()
+    except config.ConfigError as exc:
+        _say(f"config error: {exc}")
+        _say(f"running here: config error: {exc}")
+        return _finish(here.run(command.argv, cwd, timing=timing, say=_say))
+
+    if cfg is None:
+        _say("running here: no config")
+        return _finish(here.run(command.argv, cwd, timing=timing, say=_say))
+
+    repo = cfg.repo_for(wt) if wt is not None else None
+    if repo is None:
+        _say("running here: this repository is not in the config")
+        return _finish(here.run(command.argv, cwd, timing=timing, say=_say))
+
+    verdict = commands.classify(command, repo, cwd, root)
+    if not verdict.heavy:
+        _say(f"running here: not a heavy command: {verdict.reason}")
+        return _finish(here.run(command.argv, cwd, timing=timing, say=_say))
+
+    _say("running here: local slot")
     code = here.run(command.argv, cwd, timing=timing, say=_say)
     return _finish(code)
