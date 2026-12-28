@@ -88,39 +88,73 @@ class Probe:
     git: str = ""
 
 
-def _terminate_many(procs: Sequence[subprocess.Popen[bytes]]) -> None:
-    alive = [proc for proc in procs if proc.poll() is None]
+class _SlotProc:
+    def __init__(self, proc: subprocess.Popen[bytes]) -> None:
+        self.proc = proc
+        self._lock = threading.Lock()
+
+    def poll(self) -> int | None:
+        with self._lock:
+            return self.proc.poll()
+
+    def terminate_if_alive(self) -> bool:
+        with self._lock:
+            if self.proc.poll() is not None:
+                return False
+            try:
+                self.proc.terminate()
+            except OSError:
+                return False
+            return True
+
+    def kill_if_alive(self) -> bool:
+        with self._lock:
+            if self.proc.poll() is not None:
+                return False
+            try:
+                self.proc.kill()
+            except OSError:
+                return False
+            return True
+
+    def wait_until(self, deadline: float) -> int | None:
+        while True:
+            rc = self.poll()
+            if rc is not None:
+                return rc
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            time.sleep(min(0.01, remaining))
+
+    def terminate(self) -> None:
+        _terminate_many((self,))
+
+
+def _wait_all(slots: Sequence[_SlotProc], timeout: float) -> list[_SlotProc]:
+    pending = list(slots)
+    deadline = time.monotonic() + max(0.0, timeout)
+    while pending:
+        pending = [slot for slot in pending if slot.poll() is None]
+        if not pending:
+            return []
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return pending
+        time.sleep(min(0.01, remaining))
+    return []
+
+
+def _terminate_many(slots: Sequence[_SlotProc]) -> None:
+    alive = [slot for slot in slots if slot.terminate_if_alive()]
     if not alive:
         return
-    for proc in alive:
-        try:
-            proc.terminate()
-        except OSError:
-            pass
-    grace = time.monotonic() + 0.2
-    for proc in alive:
-        if proc.poll() is None:
-            remaining = max(0.0, grace - time.monotonic())
-            try:
-                proc.wait(timeout=remaining)
-            except subprocess.TimeoutExpired:
-                pass
-    for proc in alive:
-        if proc.poll() is None:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-    for proc in alive:
-        if proc.poll() is None:
-            try:
-                proc.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                pass
-
-
-def _terminate_proc(proc: subprocess.Popen[bytes]) -> None:
-    _terminate_many((proc,))
+    survivors = _wait_all(alive, 0.2)
+    if not survivors:
+        return
+    killed = [slot for slot in survivors if slot.kill_if_alive()]
+    if killed:
+        _wait_all(killed, 1.0)
 
 
 def _close_streams(proc: subprocess.Popen[bytes]) -> None:
@@ -154,12 +188,12 @@ def probe_all(
     deadline = time.monotonic() + max(0.0, timeout)
     count = len(machines)
     results: list[Probe | None] = [None] * count
-    procs: list[subprocess.Popen[bytes] | None] = [None] * count
+    slots: list[_SlotProc | None] = [None] * count
     timed_out: list[bool] = [False] * count
     state_lock = threading.Lock()
 
     def _probe_one(idx: int, machine: Machine) -> None:
-        proc: subprocess.Popen[bytes] | None = None
+        slot: _SlotProc | None = None
         try:
             try:
                 proc = open_helper(machine, "probe")
@@ -167,12 +201,12 @@ def probe_all(
                 results[idx] = Probe(machine=machine, error=str(exc))
                 return
 
+            slot = _SlotProc(proc)
             with state_lock:
                 if timed_out[idx]:
-                    _terminate_proc(proc)
                     results[idx] = Probe(machine=machine, error=timeout_msg)
                     return
-                procs[idx] = proc
+                slots[idx] = slot
 
             assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
             channel = Channel(proc.stdout, proc.stdin)
@@ -228,10 +262,9 @@ def probe_all(
                         results[idx] = Probe(
                             machine=machine, error=f"invalid probe response: {exc}"
                         )
-                try:
-                    proc.wait(timeout=min(1.0, max(0.2, deadline - time.monotonic())))
-                except subprocess.TimeoutExpired:
-                    _terminate_proc(proc)
+                grace = min(1.0, max(0.2, deadline - time.monotonic()))
+                if slot.wait_until(time.monotonic() + grace) is None:
+                    slot.terminate()
                 return
 
             with state_lock:
@@ -239,11 +272,9 @@ def probe_all(
                     results[idx] = Probe(machine=machine, error=timeout_msg)
                     return
 
-            remaining = max(0.0, deadline - time.monotonic())
-            try:
-                proc.wait(timeout=remaining)
-            except subprocess.TimeoutExpired:
-                _terminate_proc(proc)
+            rc = slot.wait_until(deadline)
+            if rc is None:
+                slot.terminate()
                 results[idx] = Probe(machine=machine, error=timeout_msg)
                 return
 
@@ -259,18 +290,18 @@ def probe_all(
             err_text = _collapse_stderr(err_bytes)
             if err_text:
                 results[idx] = Probe(machine=machine, error=err_text)
-            elif proc.returncode not in (0, None):
+            elif rc != 0:
                 results[idx] = Probe(
-                    machine=machine, error=f"ssh exited with status {proc.returncode}"
+                    machine=machine, error=f"ssh exited with status {rc}"
                 )
             else:
                 results[idx] = Probe(
                     machine=machine, error="helper closed connection without answering"
                 )
         finally:
-            if proc is not None:
-                _terminate_proc(proc)
-                _close_streams(proc)
+            if slot is not None:
+                slot.terminate()
+                _close_streams(slot.proc)
 
     threads = [
         threading.Thread(target=_probe_one, args=(idx, machine), daemon=True)
@@ -283,14 +314,14 @@ def probe_all(
         remaining = max(0.0, deadline - time.monotonic())
         thread.join(timeout=remaining)
 
-    to_kill: list[subprocess.Popen[bytes]] = []
+    to_kill: list[_SlotProc] = []
     with state_lock:
         for idx, thread in enumerate(threads):
             if thread.is_alive():
                 timed_out[idx] = True
-                proc = procs[idx]
-                if proc is not None:
-                    to_kill.append(proc)
+                slot = slots[idx]
+                if slot is not None:
+                    to_kill.append(slot)
 
     _terminate_many(to_kill)
 

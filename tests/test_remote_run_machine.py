@@ -11,6 +11,7 @@ import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 from remote_run.config import Machine
 from remote_run.machine import SSH, Probe, open_helper, probe_all, unfit_reason
@@ -116,6 +117,29 @@ class MachineTests(unittest.TestCase):
         self.assertFalse(discharging(self.sysfs))
         self.supply("BAT0", type="Battery", status="Discharging")
         self.assertTrue(discharging(self.sysfs))
+
+        # BUILD_FORGE_POWER_SUPPLY overrides the default sysfs path; explicit arg wins
+        empty_sysfs = self.box.here / "empty_power_supply"
+        empty_sysfs.mkdir()
+        with mock.patch.dict(os.environ, {"BUILD_FORGE_POWER_SUPPLY": self.sysfs}):
+            self.assertTrue(discharging())
+            self.assertFalse(discharging(str(empty_sysfs)))
+        with mock.patch.dict(os.environ, {"BUILD_FORGE_POWER_SUPPLY": str(empty_sysfs)}):
+            self.assertFalse(discharging())
+
+        # Fake ssh isolates remote probe() to self.box.there/power_supply
+        laptop = Machine(name="laptop", ssh="laptop.example", root="~/cache")
+        (p_ac,) = probe_all([laptop], timeout=5.0)
+        self.assertIsNone(p_ac.error)
+        self.assertFalse(p_ac.discharging)
+
+        remote_bat = self.box.there / "power_supply" / "BAT0"
+        remote_bat.mkdir(parents=True, exist_ok=True)
+        (remote_bat / "type").write_text("Battery\n", encoding="utf-8")
+        (remote_bat / "status").write_text("Discharging\n", encoding="utf-8")
+        (p_bat,) = probe_all([laptop], timeout=5.0)
+        self.assertIsNone(p_bat.error)
+        self.assertTrue(p_bat.discharging)
 
     def test_silent_machines_cost_one_timeout_together(self) -> None:
         silent = Machine(name="silent", ssh="silent.example", root=str(self.box.there / "cache"))
@@ -245,6 +269,12 @@ class MachineTests(unittest.TestCase):
         remote_root = self.box.there / "fresh-root"
         self.assertFalse(remote_root.exists())
 
+        remote_env = {
+            "HOME": str(self.box.there),
+            "PATH": f"{self.box.there / 'bin'}:{os.environ['PATH']}",
+            "BUILD_FORGE_POWER_SUPPLY": str(self.box.there / "power_supply"),
+        }
+
         res = probe(
             {
                 "root": str(remote_root),
@@ -252,7 +282,7 @@ class MachineTests(unittest.TestCase):
                 "repo": "myrepo",
                 "tree": "mytree",
                 "java_home": None,
-                "env": {},
+                "env": remote_env,
             }
         )
         self.assertFalse(remote_root.exists())
@@ -261,6 +291,8 @@ class MachineTests(unittest.TestCase):
         self.assertEqual(res["reclaimable_gib"], 0.0)
         self.assertGreater(res["disk_gib"], 0.0)
         self.assertGreater(res["memory_gib"], 0.0)
+        self.assertTrue(res["service_ok"])
+        self.assertFalse(res["discharging"])
 
         locks_dir = remote_root / "locks"
         slot0 = FileLock(str(locks_dir / "slot-0.lock"))
@@ -295,7 +327,7 @@ class MachineTests(unittest.TestCase):
                 "repo": "myrepo",
                 "tree": "mytree",
                 "java_home": None,
-                "env": {},
+                "env": remote_env,
             }
         )
         self.assertEqual(res2["slots_free"], 1)
@@ -310,7 +342,7 @@ class MachineTests(unittest.TestCase):
                 "repo": "myrepo",
                 "tree": "other",
                 "java_home": None,
-                "env": {},
+                "env": remote_env,
             }
         )
         self.assertEqual(res3["slots_free"], 0)
@@ -339,6 +371,7 @@ class MachineTests(unittest.TestCase):
             ({}, str(jdk_ok), True),
             ({"JAVA_HOME": "~/jdk-ok"}, str(jdk_missing), True),
             ({"JAVA_HOME": "~/jdk-missing"}, str(jdk_ok), False),
+            ({"JAVA_HOME": ""}, str(jdk_missing), True),
         ):
             with self.subTest(machine_env=machine_env, req_java_home=req_java_home):
                 m = Machine(
@@ -530,6 +563,80 @@ class MachineTests(unittest.TestCase):
         self.assertEqual(r_busy.returncode, 0)
         self.assertIn("slot busy", r_busy.stdout)
         self.assertRegex(r_busy.stdout, r"hot: .*load")
+
+    def test_probe_all_serializes_timeout_termination(self) -> None:
+        r_out, w_out = os.pipe()
+        r_in, w_in = os.pipe()
+        r_err, w_err = os.pipe()
+        overlaps: list[str] = []
+        active_lock = threading.Lock()
+        active_calls = 0
+
+        class _GuardedProc:
+            def __init__(self) -> None:
+                self.stdin = os.fdopen(w_in, "wb")
+                self.stdout = os.fdopen(r_out, "rb")
+                self.stderr = os.fdopen(r_err, "rb")
+                self._w_out = w_out
+                self._r_in = r_in
+                self._w_err = w_err
+                self._dead = False
+                self.returncode: int | None = None
+
+            def _enter(self, name: str) -> None:
+                nonlocal active_calls
+                with active_lock:
+                    if active_calls > 0:
+                        overlaps.append(name)
+                    active_calls += 1
+
+            def _leave(self) -> None:
+                nonlocal active_calls
+                with active_lock:
+                    active_calls -= 1
+
+            def poll(self) -> int | None:
+                self._enter("poll")
+                try:
+                    time.sleep(0.02)
+                    return self.returncode
+                finally:
+                    self._leave()
+
+            def terminate(self) -> None:
+                self._enter("terminate")
+                try:
+                    if not self._dead:
+                        self._dead = True
+                        for fd in (self._w_out, self._r_in, self._w_err):
+                            try:
+                                os.close(fd)
+                            except OSError:
+                                pass
+                    time.sleep(0.08)
+                    self.returncode = -15
+                finally:
+                    self._leave()
+
+            def kill(self) -> None:
+                self.terminate()
+
+            def wait(self, timeout: float | None = None) -> int:
+                self._enter("wait")
+                try:
+                    time.sleep(0.05)
+                    if self.returncode is None:
+                        raise subprocess.TimeoutExpired(["ssh"], timeout or 0.0)
+                    return self.returncode
+                finally:
+                    self._leave()
+
+        fake_proc = _GuardedProc()
+        silent = Machine(name="silent", ssh="silent.example", root="~/cache")
+        with mock.patch("remote_run.machine.open_helper", return_value=fake_proc):
+            (result,) = probe_all([silent], timeout=0.15)
+        self.assertIn("no answer", result.error or "")
+        self.assertEqual(overlaps, [])
 
 
 if __name__ == "__main__":

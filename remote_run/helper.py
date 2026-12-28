@@ -207,8 +207,11 @@ def _read_text(path: str) -> str:
         return ""
 
 
-def discharging(power_supply: str = "/sys/class/power_supply") -> bool:
-    base = os.fspath(power_supply)
+def discharging(power_supply: Optional[str] = None) -> bool:
+    if power_supply is None:
+        base = os.environ.get("BUILD_FORGE_POWER_SUPPLY") or "/sys/class/power_supply"
+    else:
+        base = os.fspath(power_supply)
     try:
         entries = os.listdir(base)
     except OSError:
@@ -391,7 +394,10 @@ def probe(request: dict) -> dict:
     for key, value in machine_env.items():
         cmd_env[str(key)] = str(value)
 
-    effective_java_home = machine_env.get("JAVA_HOME") or request.get("java_home")
+    if "JAVA_HOME" in machine_env:
+        effective_java_home = machine_env["JAVA_HOME"]
+    else:
+        effective_java_home = request.get("java_home")
     if effective_java_home:
         java_bin = os.path.join(os.path.expanduser(str(effective_java_home)), "bin", "java")
         java_ok = os.path.isfile(java_bin) and os.access(java_bin, os.X_OK)
@@ -409,7 +415,7 @@ def probe(request: dict) -> dict:
         "memory_gib": _memory_available_gib(),
         "disk_gib": _disk_free_gib(expanded_root),
         "reclaimable_gib": reclaimable,
-        "discharging": discharging(),
+        "discharging": discharging(cmd_env.get("BUILD_FORGE_POWER_SUPPLY") or None),
         "slots_free": slots_free,
         "tree_busy": tree_busy,
         "java_ok": java_ok,

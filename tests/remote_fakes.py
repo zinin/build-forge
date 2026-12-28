@@ -206,6 +206,7 @@ import time
 THERE_HOME = {there_home!r}
 THERE_PATH = {there_path!r}
 THERE_TMP = {there_tmp!r}
+THERE_POWER = {there_power!r}
 
 _OPTS_WITH_ARG = set("BbcDEeFIiJLlmoOPpQRSWw")
 
@@ -275,6 +276,7 @@ def main():
         "LOGNAME": os.environ.get("LOGNAME", "test"),
         "SHELL": "/bin/sh",
         "GIT_CONFIG_NOSYSTEM": "1",
+        "BUILD_FORGE_POWER_SUPPLY": THERE_POWER,
     }}
     os.makedirs(THERE_TMP, exist_ok=True)
     child = subprocess.Popen(
@@ -691,6 +693,7 @@ class Sandbox:
         self._there_bin = self.there / "bin"
         self._there_units = self.there / "units"
         self._there_tmp = self.there / "tmp"
+        self._there_power = self.there / "power_supply"
         for directory in (
             self.here,
             self.here / "bin",
@@ -698,6 +701,7 @@ class Sandbox:
             self._there_bin,
             self._there_units,
             self._there_tmp,
+            self._there_power,
             self.repo,
             self._bin_dir,
             self._runs_dir,
@@ -737,6 +741,7 @@ class Sandbox:
                 there_home=str(self.there),
                 there_path=there_path,
                 there_tmp=str(self._there_tmp),
+                there_power=str(self._there_power),
             ),
         )
         self._write_executable(
