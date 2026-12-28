@@ -251,7 +251,58 @@ class SlotTests(unittest.TestCase):
         r = self.box.run("--", "./gradlew", "build")
         self.assertEqual((r.returncode, r.stderr.splitlines()[-1]), (0, "remote-run: exit 0"))
         self.assertIn("remote-run: could not open local lock", r.stderr)
+        self.assertIn("remote-run: running here: local lock unavailable", r.stderr)
+        self.assertNotIn("local slot is busy", r.stderr)
         self.assertEqual(r.stderr.count("remote-run: running here:"), 1)
+
+        r_here = self.box.run("--here", "--", "./gradlew", "build")
+        self.assertEqual((r_here.returncode, r_here.stderr.splitlines()[-1]), (0, "remote-run: exit 0"))
+        self.assertIn("remote-run: could not open local lock", r_here.stderr)
+        self.assertIn("remote-run: running here: --here", r_here.stderr)
+        self.assertEqual(r_here.stderr.count("remote-run: running here:"), 1)
+
+    def test_shared_lock_release_refuses_remove_without_unlinking_or_leaking(self) -> None:
+        lock_path = self.box.here / "shared-remove.lock"
+        a, b, c = (FileLock(str(lock_path)) for _ in range(3))
+        for lock in (a, b, c):
+            self.addCleanup(lock.release)
+        self.assertTrue(a.acquire(shared=True, wait=0))
+        self.assertTrue(b.acquire(shared=True, wait=0))
+        fd_a = a._fd
+        assert fd_a is not None
+
+        with self.assertRaisesRegex(ValueError, "shared"):
+            a.release(remove=True)
+
+        self.assertIsNone(a._fd)
+        with self.assertRaises(OSError):
+            os.fstat(fd_a)
+        self.assertTrue(lock_path.exists())
+        self.assertFalse(c.acquire(wait=0))
+        b.release()
+        self.assertTrue(c.acquire(wait=0))
+
+    def test_sandbox_lock_path_expands_tilde_safely_and_fakes_avoids_tomllib(self) -> None:
+        fakes_tree = ast.parse(
+            (REPO_ROOT / "tests" / "remote_fakes.py").read_text(encoding="utf-8"),
+            filename="tests/remote_fakes.py",
+        )
+        for node in ast.walk(fakes_tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotEqual(alias.name, "tomllib")
+            elif isinstance(node, ast.ImportFrom):
+                self.assertNotEqual(node.module, "tomllib")
+
+        self.box.config(local={"lock": "~/custom/exclusive.lock"})
+        self.assertEqual(self.box._lock_path(), self.box.here / "custom" / "exclusive.lock")
+        with self.box.busy_here():
+            self.assertTrue(self.box.slot_taken())
+            self.assertTrue((self.box.here / "custom" / "exclusive.lock").exists())
+        self.assertFalse(self.box.slot_taken())
+
+        self.box.config(local={"lock": "~//leading-slash.lock"})
+        self.assertEqual(self.box._lock_path(), self.box.here / "leading-slash.lock")
 
     def test_helper_is_standalone_and_python_39_compatible(self) -> None:
         source = (REPO_ROOT / "remote_run" / "helper.py").read_text(encoding="utf-8")

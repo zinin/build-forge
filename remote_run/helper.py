@@ -11,6 +11,7 @@ class FileLock:
     def __init__(self, path: str) -> None:
         self.path: str = os.fspath(path)
         self._fd: Optional[int] = None
+        self._shared: bool = False
 
     def acquire(self, *, shared: bool = False, wait: float = 1.0) -> bool:
         if self._fd is not None:
@@ -60,6 +61,7 @@ class FileLock:
                         and fd_stat.st_ino == path_stat.st_ino
                     ):
                         self._fd = fd
+                        self._shared = shared
                         acquired = True
                         return True
             finally:
@@ -111,9 +113,13 @@ class FileLock:
         fd = self._fd
         if fd is None:
             return
+        shared = self._shared
         self._fd = None
+        self._shared = False
         try:
             if remove:
+                if shared:
+                    raise ValueError(f"cannot remove a shared lock: {self.path}")
                 try:
                     fd_stat = os.fstat(fd)
                     path_stat = os.stat(self.path)

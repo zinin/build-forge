@@ -31,17 +31,20 @@ def _run_here_with_optional_slot(
     *,
     reason_if_free: str,
     reason_if_busy: str,
+    reason_if_error: str,
     timing: Timing,
 ) -> int:
     slot = FileLock(str(lock_path))
     held = False
     try:
         held = slot.acquire(wait=0)
+        reason = reason_if_free if held else reason_if_busy
     except OSError as exc:
         _say(f"could not open local lock {lock_path}: {exc}")
+        reason = reason_if_error
 
     try:
-        _say(f"running here: {reason_if_free if held else reason_if_busy}")
+        _say(f"running here: {reason}")
         return here.run(command.argv, cwd, timing=timing, say=_say)
     finally:
         if held:
@@ -100,6 +103,7 @@ def main(argv: Sequence[str] | None = None, *, timing: Timing = Timing()) -> int
                 cwd,
                 reason_if_free="--here",
                 reason_if_busy="--here",
+                reason_if_error="--here",
                 timing=timing,
             )
         )
@@ -125,6 +129,7 @@ def main(argv: Sequence[str] | None = None, *, timing: Timing = Timing()) -> int
             cwd,
             reason_if_free="local slot",
             reason_if_busy="local slot is busy",
+            reason_if_error="local lock unavailable",
             timing=timing,
         )
     )

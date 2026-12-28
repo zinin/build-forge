@@ -17,11 +17,6 @@ from typing import Callable, Iterator, Mapping, Sequence
 
 from remote_run.timing import Timing
 
-try:
-    import tomllib
-except ImportError:
-    tomllib = None  # type: ignore[assignment]
-
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 FAST = Timing(probe=2, heartbeat=0.2, silence=1.5, transfer=20, stop_wait=3)
@@ -244,6 +239,8 @@ class Sandbox:
         self._run_counter = 0
         self._procs: list[subprocess.Popen[str]] = []
         self._run_files: dict[subprocess.Popen[str], tuple[Path, Path]] = {}
+        self._default_lock = self.here / ".local" / "state" / "build-forge" / "slot.lock"
+        self._lock = self._default_lock
 
         self._init_repo()
 
@@ -326,6 +323,18 @@ class Sandbox:
 
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
         self.config_path.write_text("\n".join(lines), encoding="utf-8")
+
+        raw_lock = local_cfg.get("lock")
+        if isinstance(raw_lock, Path):
+            self._lock = raw_lock
+        elif isinstance(raw_lock, str) and raw_lock:
+            if raw_lock.startswith("~/"):
+                rest = raw_lock[2:].lstrip("/")
+                self._lock = (self.here / rest) if rest else self._default_lock
+            else:
+                self._lock = Path(raw_lock)
+        else:
+            self._lock = self._default_lock
 
     def git(self, *args: str, cwd: Path | None = None) -> str:
         env = self._base_env()
@@ -420,22 +429,7 @@ class Sandbox:
         return bool(self.calls())
 
     def _lock_path(self) -> Path:
-        default = self.here / ".local" / "state" / "build-forge" / "slot.lock"
-        if tomllib is None or not self.config_path.is_file():
-            return default
-        try:
-            data = tomllib.loads(self.config_path.read_text(encoding="utf-8"))
-        except (OSError, tomllib.TOMLDecodeError):
-            return default
-        local = data.get("local")
-        if not isinstance(local, dict):
-            return default
-        raw = local.get("lock")
-        if not isinstance(raw, str) or not raw:
-            return default
-        if raw.startswith("~/"):
-            return self.here / raw[2:]
-        return Path(raw)
+        return self._lock
 
     def slot_taken(self) -> bool:
         path = self._lock_path()
