@@ -6,8 +6,8 @@ import threading
 from pathlib import Path
 from typing import Sequence
 
-from remote_run import commands, config, here, worktree
-from remote_run.helper import FileLock
+from remote_run import commands, config, here, machine, worktree
+from remote_run.helper import FileLock, is_locked
 from remote_run.timing import Timing
 
 _SAY_LOCK = threading.Lock()
@@ -22,6 +22,70 @@ def _say(message: str) -> None:
 def _finish(code: int) -> int:
     _say(f"exit {code}")
     return code
+
+
+def _local_load() -> tuple[float, int]:
+    try:
+        load = float(os.getloadavg()[0])
+    except OSError:
+        load = 0.0
+    return load, os.cpu_count() or 1
+
+
+def _status(args: Sequence[str], *, timing: Timing) -> int:
+    if len(args) > 1:
+        _say("usage: remote-run status")
+        return 2
+
+    load, cpus = _local_load()
+    try:
+        cfg = config.load()
+    except config.ConfigError as exc:
+        sys.stdout.write(f"local: load {load:.1f} of {cpus}\n")
+        sys.stdout.write(f"config error: {exc}\n")
+        sys.stdout.flush()
+        return 0
+
+    if cfg is None:
+        slot_state = "busy" if is_locked(str(config.default_lock_path())) else "free"
+        sys.stdout.write(f"local: load {load:.1f} of {cpus}, slot {slot_state}\n")
+        sys.stdout.write(f"no config ({config.default_config_path()})\n")
+        sys.stdout.flush()
+        return 0
+
+    slot_state = "busy" if is_locked(str(cfg.local.lock)) else "free"
+    sys.stdout.write(
+        f"local: load {load:.1f} of {cpus} (limit {cfg.local.max_load:g}), slot {slot_state}\n"
+    )
+
+    if not cfg.machines:
+        sys.stdout.write("no machines configured\n")
+        sys.stdout.flush()
+        return 0
+
+    wt = worktree.find(Path.cwd())
+    repo_slug, tree_slug = worktree.names(wt) if wt is not None else ("", "")
+    probes = machine.probe_all(
+        cfg.machines,
+        repo=repo_slug,
+        tree=tree_slug,
+        java_home=os.environ.get("JAVA_HOME"),
+        timeout=timing.probe,
+    )
+    for item in probes:
+        reason = machine.unfit_reason(item)
+        if reason is None:
+            sys.stdout.write(
+                f"{item.machine.name}: fits"
+                f" (load {item.load:.1f} of {item.cpus},"
+                f" {item.memory_gib:.1f} GiB memory,"
+                f" {item.disk_gib:.1f} GiB disk,"
+                f" {item.slots_free}/{item.machine.slots} slots free)\n"
+            )
+        else:
+            sys.stdout.write(f"{item.machine.name}: {reason}\n")
+    sys.stdout.flush()
+    return 0
 
 
 def _run_here_with_optional_slot(
@@ -54,8 +118,11 @@ def _run_here_with_optional_slot(
 def main(argv: Sequence[str] | None = None, *, timing: Timing = Timing()) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
 
+    if args and args[0] == "status":
+        return _status(args, timing=timing)
+
     if "--" not in args:
-        _say("usage: remote-run [--here] -- <command> [args...]")
+        _say("usage: remote-run [--here] -- <command> [args...] | remote-run status")
         return _finish(2)
 
     sep = args.index("--")

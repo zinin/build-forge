@@ -55,6 +55,7 @@ def _toml_table(header: str, data: Mapping[str, object]) -> list[str]:
     lines.append("")
     return lines
 
+
 _SLEEPER_SCRIPT = """\
 #!/usr/bin/env python3
 import sys
@@ -193,6 +194,468 @@ if slow_file.exists():
 sys.exit(exit_code)
 """
 
+_FAKE_SSH_TEMPLATE = """\
+#!/usr/bin/env python3
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+THERE_HOME = {there_home!r}
+THERE_PATH = {there_path!r}
+THERE_TMP = {there_tmp!r}
+
+_OPTS_WITH_ARG = set("BbcDEeFIiJLlmoOPpQRSWw")
+
+
+def _parse_args(argv):
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg == "--":
+            idx += 1
+            break
+        if not arg.startswith("-") or arg == "-":
+            break
+        opt = arg[1:2]
+        if opt in _OPTS_WITH_ARG:
+            if len(arg) == 2:
+                idx += 2
+            else:
+                idx += 1
+        else:
+            idx += 1
+    if idx >= len(argv):
+        return None, ""
+    return argv[idx], " ".join(argv[idx + 1 :])
+
+
+def _write_all(fd, data):
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise BrokenPipeError()
+        written += n
+
+
+def main():
+    host, remote_cmd = _parse_args(sys.argv[1:])
+    if not host:
+        sys.stderr.write("ssh: missing destination\\n")
+        sys.stderr.flush()
+        sys.exit(255)
+
+    hostname = host.split("@", 1)[-1]
+    if hostname == "unreachable.example":
+        sys.stderr.write(
+            f"ssh: connect to host {{hostname}} port 22: Connection timed out\\n"
+        )
+        sys.stderr.flush()
+        sys.exit(255)
+
+    if hostname == "silent.example":
+        def _die(signum, _frame):
+            os._exit(128 + signum)
+
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, _die)
+        while True:
+            time.sleep(60)
+
+    remote_env = {{
+        "HOME": THERE_HOME,
+        "PATH": THERE_PATH,
+        "LANG": "C.UTF-8",
+        "TMPDIR": THERE_TMP,
+        "USER": os.environ.get("USER", "test"),
+        "LOGNAME": os.environ.get("LOGNAME", "test"),
+        "SHELL": "/bin/sh",
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }}
+    os.makedirs(THERE_TMP, exist_ok=True)
+    child = subprocess.Popen(
+        ["/bin/sh", "-c", remote_cmd],
+        cwd=THERE_HOME,
+        env=remote_env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+    received_sig = [0]
+
+    def _on_signal(signum, _frame):
+        received_sig[0] = signum
+        if child.poll() is None:
+            try:
+                child.terminate()
+            except OSError:
+                pass
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, _on_signal)
+
+    def _pump_in():
+        try:
+            while True:
+                chunk = os.read(0, 65536)
+                if not chunk:
+                    break
+                _write_all(child.stdin.fileno(), chunk)
+        except OSError:
+            pass
+        finally:
+            try:
+                child.stdin.close()
+            except OSError:
+                pass
+
+    def _pump_stream(stream, target_fd):
+        try:
+            while True:
+                chunk = os.read(stream.fileno(), 65536)
+                if not chunk:
+                    break
+                _write_all(target_fd, chunk)
+        except OSError:
+            pass
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    t_in = threading.Thread(target=_pump_in, daemon=True)
+    t_out = threading.Thread(target=_pump_stream, args=(child.stdout, 1), daemon=True)
+    t_err = threading.Thread(target=_pump_stream, args=(child.stderr, 2), daemon=True)
+    t_in.start()
+    t_out.start()
+    t_err.start()
+
+    while True:
+        try:
+            rc = child.wait(timeout=0.5)
+            break
+        except subprocess.TimeoutExpired:
+            if received_sig[0]:
+                try:
+                    child.kill()
+                except OSError:
+                    pass
+                try:
+                    rc = child.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    rc = -received_sig[0]
+                break
+
+    t_out.join(timeout=5.0)
+    t_err.join(timeout=5.0)
+    if rc < 0:
+        sys.exit(128 + (-rc))
+    if received_sig[0]:
+        sys.exit(128 + received_sig[0])
+    sys.exit(rc)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+_FAKE_SYSTEMD_RUN_TEMPLATE = """\
+#!/usr/bin/env python3
+import ctypes
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+UNITS_DIR = Path({units_dir!r})
+ARGS_FILE = Path({args_file!r})
+
+_PR_SET_CHILD_SUBREAPER = 36
+_OPTS_WITH_ARG = {{
+    "-u",
+    "--unit",
+    "-p",
+    "--property",
+    "-E",
+    "--setenv",
+    "--working-directory",
+    "--description",
+    "--slice",
+    "--uid",
+    "--gid",
+}}
+
+
+def _parse_args(argv):
+    unit = None
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg == "--":
+            idx += 1
+            break
+        if not arg.startswith("-") or arg == "-":
+            break
+        if arg.startswith("--unit="):
+            unit = arg.split("=", 1)[1]
+            idx += 1
+            continue
+        if arg in ("-u", "--unit"):
+            if idx + 1 < len(argv):
+                unit = argv[idx + 1]
+                idx += 2
+            else:
+                idx += 1
+            continue
+        if arg in _OPTS_WITH_ARG:
+            idx += 2
+            continue
+        idx += 1
+    return unit or f"run-{{os.getpid()}}", argv[idx:]
+
+
+def _descendants(root_pid):
+    children = {{}}
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        try:
+            raw = Path(f"/proc/{{pid}}/stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        rparen = raw.rfind(")")
+        if rparen < 0:
+            continue
+        fields = raw[rparen + 2 :].split()
+        if len(fields) < 2:
+            continue
+        try:
+            ppid = int(fields[1])
+        except ValueError:
+            continue
+        children.setdefault(ppid, []).append(pid)
+
+    found = []
+    stack = list(children.get(root_pid, ()))
+    seen = set()
+    while stack:
+        pid = stack.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        found.append(pid)
+        stack.extend(children.get(pid, ()))
+    return found
+
+
+def _reap_children():
+    while True:
+        try:
+            pid, _status = os.waitpid(-1, os.WNOHANG)
+            if pid == 0:
+                return
+        except ChildProcessError:
+            return
+
+
+def _kill_descendants(root_pid):
+    for sig, wait_sec in ((signal.SIGTERM, 0.5), (signal.SIGKILL, 2.0)):
+        deadline = time.monotonic() + wait_sec
+        sent = set()
+        while True:
+            _reap_children()
+            pids = _descendants(root_pid)
+            if not pids:
+                return
+            for pid in pids:
+                if pid not in sent or sig == signal.SIGKILL:
+                    try:
+                        os.kill(pid, sig)
+                    except OSError:
+                        pass
+                    sent.add(pid)
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.02)
+    _reap_children()
+
+
+def main():
+    ARGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(ARGS_FILE, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(sys.argv[1:]) + "\\n")
+
+    unit, cmd = _parse_args(sys.argv[1:])
+    if not cmd:
+        sys.stderr.write("systemd-run: missing command\\n")
+        sys.exit(2)
+
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
+    except OSError:
+        pass
+
+    UNITS_DIR.mkdir(parents=True, exist_ok=True)
+    unit_file = UNITS_DIR / unit
+    unit_file.write_text(str(os.getpid()), encoding="utf-8")
+
+    child = None
+    received_sig = [0]
+
+    def _forward(signum, _frame):
+        received_sig[0] = signum
+        if child is not None and child.poll() is None:
+            try:
+                child.send_signal(signum)
+            except OSError:
+                pass
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, _forward)
+
+    rc = 1
+    try:
+        child = subprocess.Popen(cmd)
+        rc = child.wait()
+    finally:
+        _kill_descendants(os.getpid())
+        try:
+            unit_file.unlink()
+        except FileNotFoundError:
+            pass
+
+    if rc < 0:
+        sys.exit(128 + (-rc))
+    if received_sig[0]:
+        sys.exit(128 + received_sig[0])
+    sys.exit(rc)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+_FAKE_SYSTEMCTL_TEMPLATE = """\
+#!/usr/bin/env python3
+import sys
+from pathlib import Path
+
+UNITS_DIR = Path({units_dir!r})
+STATE_FILE = Path({state_file!r})
+
+
+def main():
+    args = sys.argv[1:]
+    quiet = False
+    pos = []
+    for arg in args:
+        if arg == "--user":
+            continue
+        if arg in ("-q", "--quiet"):
+            quiet = True
+            continue
+        if arg.startswith("-"):
+            continue
+        pos.append(arg)
+
+    if not pos:
+        sys.exit(1)
+
+    cmd = pos[0]
+    if cmd == "is-system-running":
+        state = "running"
+        if STATE_FILE.exists():
+            state = STATE_FILE.read_text(encoding="utf-8").strip() or "running"
+        if not quiet:
+            sys.stdout.write(state + "\\n")
+            sys.stdout.flush()
+        sys.exit(0 if state == "running" else 1)
+
+    if cmd == "is-active" and len(pos) >= 2:
+        unit = pos[1]
+        active = (UNITS_DIR / unit).exists()
+        if not quiet:
+            sys.stdout.write(("active" if active else "inactive") + "\\n")
+            sys.stdout.flush()
+        sys.exit(0 if active else 3)
+
+    sys.stderr.write(f"systemctl: unsupported command: {{' '.join(pos)}}\\n")
+    sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+_FAKE_CARGO_TEMPLATE = """\
+#!/usr/bin/env python3
+import os
+import sys
+from pathlib import Path
+
+VERSION_FILE = Path({version_file!r})
+
+
+def main():
+    args = sys.argv[1:]
+    if args and args[0] in ("-V", "--version"):
+        version = "cargo 1.93.1"
+        if VERSION_FILE.exists():
+            version = VERSION_FILE.read_text(encoding="utf-8").strip()
+        sys.stdout.write(version + "\\n")
+        sys.stdout.flush()
+        sys.exit(0)
+    sys.stdout.write(f"args: {{' '.join(args)}}\\n")
+    sys.stdout.write(f"cwd: {{os.getcwd()}}\\n")
+    sys.stdout.flush()
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+_FAKE_JAVA_TEMPLATE = """\
+#!/usr/bin/env python3
+import sys
+from pathlib import Path
+
+VERSION_FILE = Path({version_file!r})
+
+
+def main():
+    args = sys.argv[1:]
+    version = 'openjdk version "25.0.1"'
+    if VERSION_FILE.exists():
+        version = VERSION_FILE.read_text(encoding="utf-8").strip()
+    if "--version" in args:
+        sys.stdout.write(version + "\\n")
+        sys.stdout.flush()
+    else:
+        sys.stderr.write(version + "\\n")
+        sys.stderr.flush()
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
 
 def _minimal_path(extra: tuple[Path, ...] = ()) -> str:
     parts: list[str] = []
@@ -225,16 +688,32 @@ class Sandbox:
         self._bin_dir = self.root / "bin"
         self._runs_dir = self.root / "runs"
         self._tmp_dir = self.root / "tmp"
-        for directory in (self.here, self.there, self.repo, self._bin_dir, self._runs_dir, self._tmp_dir):
+        self._there_bin = self.there / "bin"
+        self._there_units = self.there / "units"
+        self._there_tmp = self.there / "tmp"
+        for directory in (
+            self.here,
+            self.here / "bin",
+            self.there,
+            self._there_bin,
+            self._there_units,
+            self._there_tmp,
+            self.repo,
+            self._bin_dir,
+            self._runs_dir,
+            self._tmp_dir,
+        ):
             directory.mkdir(parents=True, exist_ok=True)
 
         self._calls_file = self.root / "calls"
+        self._service_args_file = self.root / "service-args.jsonl"
         self._sleeper_path = self._bin_dir / "sleeper"
         self._holder_path = self._bin_dir / "hold_lock.py"
         self._runner_path = self._bin_dir / "run_cli.py"
         self._write_executable(self._sleeper_path, _SLEEPER_SCRIPT)
         self._write_executable(self._holder_path, _LOCK_HOLDER_SCRIPT)
         self._write_executable(self._runner_path, _RUN_CLI_SCRIPT)
+        self._install_remote_fakes()
 
         self._run_counter = 0
         self._procs: list[subprocess.Popen[str]] = []
@@ -249,6 +728,43 @@ class Sandbox:
         path.write_bytes(text.encode("utf-8"))
         path.chmod(0o755)
         return path
+
+    def _install_remote_fakes(self) -> None:
+        there_path = _minimal_path((self._there_bin,))
+        self._write_executable(
+            self.here / "bin" / "ssh",
+            _FAKE_SSH_TEMPLATE.format(
+                there_home=str(self.there),
+                there_path=there_path,
+                there_tmp=str(self._there_tmp),
+            ),
+        )
+        self._write_executable(
+            self._there_bin / "systemd-run",
+            _FAKE_SYSTEMD_RUN_TEMPLATE.format(
+                units_dir=str(self._there_units),
+                args_file=str(self._service_args_file),
+            ),
+        )
+        self._write_executable(
+            self._there_bin / "systemctl",
+            _FAKE_SYSTEMCTL_TEMPLATE.format(
+                units_dir=str(self._there_units),
+                state_file=str(self.there / "systemd-state"),
+            ),
+        )
+        self._write_executable(
+            self._there_bin / "cargo",
+            _FAKE_CARGO_TEMPLATE.format(
+                version_file=str(self.there / "cargo-version"),
+            ),
+        )
+        self._write_executable(
+            self._there_bin / "java",
+            _FAKE_JAVA_TEMPLATE.format(
+                version_file=str(self.there / "java-version"),
+            ),
+        )
 
     def _init_repo(self) -> None:
         self.git("init", "-q", cwd=self.repo)
@@ -273,6 +789,35 @@ class Sandbox:
             "LANG": "C.UTF-8",
             "TMPDIR": str(self._tmp_dir),
         }
+
+    @contextlib.contextmanager
+    def path_env(self) -> Iterator[None]:
+        updates = {
+            "HOME": str(self.here),
+            "PATH": _minimal_path((self.here / "bin",)),
+        }
+        saved = {key: os.environ.get(key) for key in updates}
+        os.environ.update(updates)
+        try:
+            yield
+        finally:
+            for key, old in saved.items():
+                if old is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = old
+
+    def service_args(self) -> list[str]:
+        if not self._service_args_file.exists():
+            return []
+        lines = [
+            line
+            for line in self._service_args_file.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        if not lines:
+            return []
+        return list(json.loads(lines[-1]))
 
     def write(self, name: str, text: str | bytes) -> Path:
         path = self.repo / name
@@ -530,6 +1075,46 @@ class Sandbox:
         found.sort()
         return found
 
+    def _pids_in_sandbox(self) -> list[int]:
+        my_pid = os.getpid()
+        marker = str(self.root).encode("utf-8")
+        env_markers = (
+            f"HOME={self.here}".encode("utf-8"),
+            f"HOME={self.there}".encode("utf-8"),
+            f"TMPDIR={self._tmp_dir}".encode("utf-8"),
+            f"TMPDIR={self._there_tmp}".encode("utf-8"),
+        )
+        found: list[int] = []
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            return []
+        for entry in entries:
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            if pid == my_pid:
+                continue
+            matched = False
+            try:
+                raw_cmd = Path(f"/proc/{pid}/cmdline").read_bytes()
+                if marker in raw_cmd:
+                    matched = True
+            except OSError:
+                pass
+            if not matched:
+                try:
+                    raw_env = Path(f"/proc/{pid}/environ").read_bytes()
+                    env_entries = raw_env.split(b"\x00")
+                    if any(em in env_entries for em in env_markers):
+                        matched = True
+                except OSError:
+                    pass
+            if matched:
+                found.append(pid)
+        found.sort()
+        return found
+
     def sleepers(self) -> list[int]:
         return self._pids_matching(str(self._sleeper_path).encode("utf-8"), exact_arg=True)
 
@@ -554,14 +1139,13 @@ class Sandbox:
                         pass
         self._procs.clear()
 
-        marker = str(self.root).encode("utf-8")
-        for pid in self._pids_matching(marker):
+        for pid in self._pids_in_sandbox():
             try:
                 os.kill(pid, signal.SIGKILL)
             except OSError:
                 pass
         end = time.monotonic() + 2.0
-        while self._pids_matching(marker) and time.monotonic() < end:
+        while self._pids_in_sandbox() and time.monotonic() < end:
             time.sleep(0.02)
 
         self._tmp.cleanup()
