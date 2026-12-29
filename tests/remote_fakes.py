@@ -631,20 +631,26 @@ import sys
 from pathlib import Path
 
 VERSION_FILE = Path({version_file!r})
+NO_CLIPPY_FILE = Path({no_clippy_file!r})
 CALLS_FILE = {calls_file!r}
 
 
 def main():
     args = sys.argv[1:]
-    is_version = bool(args) and (
-        args[0] in ("-V", "--version")
-        or (args[0].startswith("+") and len(args) > 1 and args[1] in ("-V", "--version"))
-    )
-    if is_version:
+    rest = args[1:] if (args and args[0].startswith("+")) else args
+    if len(rest) == 1 and rest[0] in ("-V", "--version"):
         version = "cargo 1.93.1"
         if VERSION_FILE.exists():
             version = VERSION_FILE.read_text(encoding="utf-8").strip()
         sys.stdout.write(version + "\\n")
+        sys.stdout.flush()
+        sys.exit(0)
+    if len(rest) == 2 and rest[0] == "clippy" and rest[1] in ("-V", "--version"):
+        if NO_CLIPPY_FILE.exists():
+            sys.stderr.write("error: 'cargo-clippy' is not installed\\n")
+            sys.stderr.flush()
+            sys.exit(1)
+        sys.stdout.write("clippy 0.1.93\\n")
         sys.stdout.flush()
         sys.exit(0)
     cwd = os.getcwd()
@@ -860,6 +866,7 @@ class Sandbox:
             self._there_bin / "cargo",
             _FAKE_CARGO_TEMPLATE.format(
                 version_file=str(self.there / "cargo-version"),
+                no_clippy_file=str(self.there / "no-clippy"),
                 calls_file=str(self._calls_file),
             ),
         )
@@ -873,6 +880,7 @@ class Sandbox:
             self.here / "bin" / "cargo",
             _FAKE_CARGO_TEMPLATE.format(
                 version_file=str(self.here / "cargo-version"),
+                no_clippy_file=str(self.here / "no-clippy"),
                 calls_file="",
             ),
         )

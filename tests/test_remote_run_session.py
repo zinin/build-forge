@@ -1227,6 +1227,130 @@ class SecretEnvFilterTests(unittest.TestCase):
         self.assertEqual(set(values_explicit), set(env))
         self.assertEqual(held_explicit, [])
 
+    def test_cargo_clippy_and_rustc_wrapper_toolchain_checks(self) -> None:
+        self.assertEqual(helper._cargo_subcommand(["cargo", "clippy"]), "clippy")
+        self.assertEqual(
+            helper._cargo_subcommand(["cargo", "+nightly", "--locked", "-v", "--color", "always", "clippy"]),
+            "clippy",
+        )
+        self.assertEqual(
+            helper._cargo_subcommand(["cargo", "--color=never", "-q", "test"]),
+            "test",
+        )
+        self.assertIsNone(helper._cargo_subcommand(["cargo", "--", "clippy"]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            no_clippy = Path(tmp) / "no-clippy"
+            cargo_script = bin_dir / "cargo"
+            cargo_script.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                "args = sys.argv[1:]\n"
+                "rest = args[1:] if args and args[0].startswith('+') else args\n"
+                "if rest == ['--version']:\n"
+                "    print('cargo 1.93.1')\n"
+                "    sys.exit(0)\n"
+                "if rest == ['clippy', '--version']:\n"
+                f"    if Path({str(no_clippy)!r}).exists():\n"
+                "        sys.stderr.write(\"error: 'cargo-clippy' is not installed\\n\")\n"
+                "        sys.exit(1)\n"
+                "    print('clippy 0.1.93')\n"
+                "    sys.exit(0)\n"
+                "sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            cargo_script.chmod(0o755)
+            wrapper_bin = bin_dir / "my-wrapper"
+            wrapper_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            wrapper_bin.chmod(0o755)
+            rel_wrapper = Path(tmp) / "tools" / "rel-wrap"
+            rel_wrapper.parent.mkdir()
+            rel_wrapper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            rel_wrapper.chmod(0o755)
+
+            base_env = {"PATH": str(bin_dir)}
+            # clippy present -> ok
+            self.assertEqual(
+                helper.toolchain("cargo", ["cargo", "+nightly", "--locked", "clippy"], tmp, base_env),
+                "cargo 1.93.1",
+            )
+            # clippy missing -> NotStarted
+            no_clippy.touch()
+            with self.assertRaisesRegex(helper.NotStarted, "clippy"):
+                helper.toolchain("cargo", ["cargo", "+nightly", "--locked", "clippy"], tmp, base_env)
+            # cargo test unaffected when clippy missing
+            self.assertEqual(
+                helper.toolchain("cargo", ["cargo", "test"], tmp, base_env),
+                "cargo 1.93.1",
+            )
+            no_clippy.unlink()
+
+            # Missing RUSTC_WRAPPER / RUSTC_WORKSPACE_WRAPPER -> NotStarted
+            with self.assertRaisesRegex(helper.NotStarted, "RUSTC_WRAPPER"):
+                helper.toolchain("cargo", ["cargo", "test"], tmp, {**base_env, "RUSTC_WRAPPER": "missing-wrapper"})
+            with self.assertRaisesRegex(helper.NotStarted, "RUSTC_WORKSPACE_WRAPPER"):
+                helper.toolchain(
+                    "cargo",
+                    ["cargo", "test"],
+                    tmp,
+                    {**base_env, "RUSTC_WORKSPACE_WRAPPER": "/nonexistent/wrapper"},
+                )
+            # Present wrappers (PATH name, relative path, absolute path, cleared) -> ok
+            for extra in (
+                {"RUSTC_WRAPPER": "my-wrapper"},
+                {"RUSTC_WRAPPER": "tools/rel-wrap"},
+                {"RUSTC_WORKSPACE_WRAPPER": str(wrapper_bin)},
+                {"RUSTC_WRAPPER": ""},
+            ):
+                with self.subTest(extra=extra):
+                    self.assertEqual(
+                        helper.toolchain("cargo", ["cargo", "test"], tmp, {**base_env, **extra}),
+                        "cargo 1.93.1",
+                    )
+
+    def test_cargo_clippy_and_rustc_wrapper_end_to_end_on_remote(self) -> None:
+        with Sandbox() as box:
+            box.config()
+            no_clippy = box.there / "no-clippy"
+            no_clippy.touch()
+
+            # 1. Missing clippy on remote refuses before start via --on (exit 75, calls == [])
+            r_no_clippy = box.run("--on", "laptop", "--", "cargo", "+nightly", "--locked", "clippy")
+            self.assertEqual((r_no_clippy.returncode, box.calls()), (75, []))
+            self.assertRegex(r_no_clippy.stderr, r'"laptop" did not start: .*clippy')
+            no_clippy.unlink()
+
+            # 2. Missing RUSTC_WRAPPER refuses before start via --on (exit 75, calls == [])
+            r_bad = box.run(
+                "--on", "laptop", "--", "cargo", "test", env={"RUSTC_WRAPPER": "missing-wrapper"}
+            )
+            self.assertEqual((r_bad.returncode, box.calls()), (75, []))
+            self.assertRegex(r_bad.stderr, r'"laptop" did not start: .*RUSTC_WRAPPER')
+
+            # 3. Available clippy + executable remote RUSTC_WRAPPER + cleared missing RUSTC_WORKSPACE_WRAPPER succeeds
+            remote_wrapper = box.there / "bin" / "my-wrapper"
+            remote_wrapper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            remote_wrapper.chmod(0o755)
+            box.config(machine={"env": {"RUSTC_WORKSPACE_WRAPPER": ""}})
+            r_ok = box.run(
+                "--on",
+                "laptop",
+                "--",
+                "cargo",
+                "+nightly",
+                "--locked",
+                "clippy",
+                env={
+                    "RUSTC_WRAPPER": "my-wrapper",
+                    "RUSTC_WORKSPACE_WRAPPER": "/nonexistent/wrapper",
+                },
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            self.assertEqual(box.calls(), [str(box.tree())])
+
 
 if __name__ == "__main__":
     unittest.main()

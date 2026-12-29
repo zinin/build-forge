@@ -1445,6 +1445,37 @@ def _proc_detail(stderr: bytes, stdout: bytes) -> str:
     return collapsed[:200]
 
 
+_CARGO_GLOBAL_NO_VALUE_OPTS: FrozenSet[str] = frozenset(
+    ("--locked", "--verbose", "-v", "-vv", "--quiet", "-q")
+)
+
+
+def _cargo_subcommand(argv: Sequence[str]) -> Optional[str]:
+    i = 1
+    n = len(argv)
+    if i < n and isinstance(argv[i], str) and argv[i].startswith("+"):
+        i += 1
+    while i < n:
+        arg = argv[i]
+        if not isinstance(arg, str):
+            return None
+        if arg == "--":
+            return None
+        if arg in _CARGO_GLOBAL_NO_VALUE_OPTS:
+            i += 1
+            continue
+        if arg == "--color":
+            i += 2
+            continue
+        if arg.startswith("--color="):
+            i += 1
+            continue
+        if arg.startswith("-"):
+            return None
+        return arg
+    return None
+
+
 def toolchain(
     tool: str,
     argv: Sequence[str],
@@ -1456,10 +1487,10 @@ def toolchain(
         cargo_bin = shutil.which("cargo", path=env_dict.get("PATH", ""))
         if not cargo_bin:
             raise NotStarted("cargo not found")
-        cmd = [cargo_bin]
+        tc_args: List[str] = []
         if len(argv) > 1 and isinstance(argv[1], str) and argv[1].startswith("+"):
-            cmd.append(argv[1])
-        cmd.append("--version")
+            tc_args.append(argv[1])
+        cmd = [cargo_bin, *tc_args, "--version"]
         try:
             proc = subprocess.run(
                 cmd,
@@ -1487,7 +1518,45 @@ def toolchain(
             + proc.stderr.decode("utf-8", errors="replace")
         )
         match = re.search(r"\bcargo\s+(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.]+)?)", text)
-        return f"cargo {match.group(1)}" if match else None
+        version_str: Optional[str] = f"cargo {match.group(1)}" if match else None
+
+        if _cargo_subcommand(argv) == "clippy":
+            clippy_cmd = [cargo_bin, *tc_args, "clippy", "--version"]
+            try:
+                cproc = subprocess.run(
+                    clippy_cmd,
+                    cwd=cwd,
+                    env=env_dict,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=15,
+                    check=False,
+                )
+            except (FileNotFoundError, PermissionError) as exc:
+                raise NotStarted("cargo clippy not found") from exc
+            except subprocess.TimeoutExpired as exc:
+                raise NotStarted("cargo clippy --version timed out") from exc
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise NotStarted(f"cargo clippy --version failed: {exc}") from exc
+            if cproc.returncode != 0:
+                detail = _proc_detail(cproc.stderr, cproc.stdout)
+                suffix = f": {detail}" if detail else ""
+                raise NotStarted(f"cargo clippy --version failed (exit {cproc.returncode}){suffix}")
+
+        for var in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"):
+            val = env_dict.get(var, "").strip()
+            if not val:
+                continue
+            if "/" in val or os.sep in val:
+                candidate = val if os.path.isabs(val) else os.path.join(cwd, val)
+                found_wrapper = os.path.isfile(candidate) and os.access(candidate, os.X_OK)
+            else:
+                found_wrapper = bool(shutil.which(val, path=env_dict.get("PATH", "")))
+            if not found_wrapper:
+                raise NotStarted(f"{var} {val!r} not found")
+
+        return version_str
 
     if tool == "gradle":
         java_home = env_dict.get("JAVA_HOME", "")
