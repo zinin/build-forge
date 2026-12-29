@@ -662,6 +662,7 @@ def _git_proc(
     base_env: Mapping[str, str] = os.environ if env is None else env
     strip = _local_git_env_vars(base_env)
     clean_env = {str(k): str(v) for k, v in base_env.items() if str(k) not in strip}
+    clean_env["GIT_ATTR_NOSYSTEM"] = "1"
     return subprocess.run(
         ["git", *args], cwd=cwd, env=clean_env, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,

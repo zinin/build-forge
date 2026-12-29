@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path, PurePath
 from unittest import mock
 
-from remote_run import snapshot, worktree
+from remote_run import helper, snapshot, worktree
 from remote_run.snapshot import Part, Snapshot, Unsupported
 from remote_run.worktree import GitError, Worktree
 from tests.remote_fakes import Sandbox
@@ -716,6 +716,79 @@ class SnapshotTests(unittest.TestCase):
 
         self.assertFalse(pwned.exists())
         self.assertEqual(self.refs(self.bare), [])
+
+    def test_info_attributes_rejects_transforms_and_allows_non_transforming(self) -> None:
+        info_attrs = self.box.repo / ".git" / "info" / "attributes"
+        info_attrs.parent.mkdir(parents=True, exist_ok=True)
+
+        # Non-transforming attributes (binary -> -text, diff=markdown) must still succeed
+        info_attrs.write_text("*.bin binary\n*.md diff=markdown\n", encoding="utf-8")
+        self.box.write("data.bin", b"\x00\r\n\xff")
+        self.box.write("doc.md", "title\r\n")
+        files = self.sent()
+        self.assertEqual(files["data.bin"], b"\x00\r\n\xff")
+        self.assertEqual(files["doc.md"], b"title\r\n")
+
+        # Transforming attribute in .git/info/attributes must be rejected for main and linked worktrees
+        info_attrs.write_text("*.txt text eol=lf\n", encoding="utf-8")
+        self.box.write("note.txt", "a\r\nb\r\n")
+        fresh_store = self.box.here / "info-attr-store"
+        with self.assertRaisesRegex(Unsupported, r"info/attributes.*note\.txt"):
+            self.take(store=fresh_store)
+        self.assertFalse(fresh_store.exists())
+
+        linked_wt = self.box.here / "linked-info-wt"
+        self.box.git("worktree", "add", "-q", str(linked_wt))
+        (linked_wt / "linked.txt").write_bytes(b"x\r\ny\r\n")
+        linked_store = self.box.here / "linked-info-store"
+        with self.assertRaisesRegex(Unsupported, r"info/attributes.*linked\.txt"):
+            self.take(worktree_path=linked_wt, store=linked_store)
+        self.assertFalse(linked_store.exists())
+
+    def test_git_attr_nosystem_set_in_build_part_and_remote_layout(self) -> None:
+        self.box.write("sample.txt", "hello\r\n")
+
+        # 1. Verify GIT_ATTR_NOSYSTEM=1 in snapshot._build_part
+        real_git = snapshot.git
+        build_envs: list[dict[str, str]] = []
+
+        def _spy_git(args, cwd, **kwargs):
+            if "add" in args and "-A" in args:
+                build_envs.append(dict(kwargs.get("env") or {}))
+            return real_git(args, cwd, **kwargs)
+
+        with mock.patch.object(snapshot, "git", side_effect=_spy_git):
+            snap = self.take()
+        self.assertTrue(build_envs)
+        for env_map in build_envs:
+            self.assertEqual(env_map.get("GIT_ATTR_NOSYSTEM"), "1")
+
+        # 2. Verify GIT_ATTR_NOSYSTEM=1 in remote helper layout
+        wt = worktree.find(self.box.repo)
+        assert wt is not None
+        repo_slug, tree_slug = worktree.names(wt)
+        st = helper.Store(str(self.box.there / "attr-cache"), repo_slug, tree_slug)
+        bare_path = st.bare("")
+        snapshot.push(snap.parts[0], self.store, bare_path, tree_slug, timeout=20)
+
+        real_run = helper.subprocess.run
+        layout_envs: list[dict[str, str]] = []
+
+        def _spy_run(cmd, *args, **kwargs):
+            if isinstance(cmd, list) and cmd and cmd[0] == "git" and "checkout" in cmd:
+                layout_envs.append(dict(kwargs.get("env") or {}))
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(helper.subprocess, "run", side_effect=_spy_run):
+            helper.lay_out(
+                st,
+                [{"path": "", "commit": snap.parts[0].commit, "head": snap.parts[0].head}],
+                [],
+                ("build",),
+            )
+        self.assertTrue(layout_envs)
+        for env_map in layout_envs:
+            self.assertEqual(env_map.get("GIT_ATTR_NOSYSTEM"), "1")
 
 
 if __name__ == "__main__":

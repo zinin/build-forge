@@ -227,6 +227,45 @@ def _prepare_part(
                 val = val_b.decode("utf-8", errors="replace")
                 raise Unsupported(f"content filter {val!r} on {display}")
 
+        empty_tree = git(
+            ["--no-optional-locks", "hash-object", "-t", "tree", os.devnull],
+            part_worktree.root,
+        ).decode("ascii").strip()
+        info_attrs_raw = git(
+            [
+                "--no-optional-locks",
+                f"--attr-source={empty_tree}",
+                "-c",
+                f"core.attributesFile={os.devnull}",
+                "-c",
+                "core.fsmonitor=false",
+                "check-attr",
+                "-z",
+                "--stdin",
+                "text",
+                "eol",
+                "crlf",
+                "ident",
+                "working-tree-encoding",
+                "filter",
+            ],
+            part_worktree.root,
+            env={"GIT_ATTR_NOSYSTEM": "1"},
+            input=all_files_raw,
+        )
+        info_tokens = info_attrs_raw.split(b"\x00")
+        if info_tokens and info_tokens[-1] == b"":
+            info_tokens.pop()
+        for idx in range(0, len(info_tokens) - 2, 3):
+            file_b = info_tokens[idx]
+            attr_b = info_tokens[idx + 1]
+            val_b = info_tokens[idx + 2]
+            if val_b not in (b"unspecified", b"unset"):
+                display = _join_rel(part_path, os.fsdecode(file_b))
+                attr = attr_b.decode("utf-8", errors="replace")
+                val = val_b.decode("utf-8", errors="replace")
+                raise Unsupported(f"git info/attributes sets {attr}={val!r} on {display}")
+
     children: list[tuple[str, _PreparedPart]] = []
     absent: list[str] = []
     for rel_b in sorted(real_gitlinks):
@@ -285,6 +324,7 @@ def _build_part(prepared: _PreparedPart, store: Path) -> list[Part]:
     ).decode("ascii").strip()
 
     part_env = {
+        "GIT_ATTR_NOSYSTEM": "1",
         "GIT_INDEX_FILE": str(index_file),
         "GIT_OBJECT_DIRECTORY": str(objects_dir),
         "GIT_ALTERNATE_OBJECT_DIRECTORIES": _alt_object_dir(
