@@ -17,11 +17,7 @@ from remote_run.helper import FileLock, is_locked
 from remote_run.timing import Timing
 
 _SAY_LOCK = threading.Lock()
-_WAIT_SIGNALS = tuple(
-    sig
-    for name in ("SIGINT", "SIGTERM", "SIGHUP")
-    if (sig := getattr(signal, name, None)) is not None
-)
+_WAIT_SIGNALS = here.CANCEL_SIGNALS
 
 
 class _WaitCancelled(Exception):

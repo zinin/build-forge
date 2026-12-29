@@ -256,7 +256,7 @@ class WorktreeAndCommandsTests(unittest.TestCase):
         delattr(signal, "SIGHUP")
         try:
             importlib.reload(here)
-            self.assertEqual(here._FORWARDED_SIGNALS, (signal.SIGINT, signal.SIGTERM))
+            self.assertEqual(here.CANCEL_SIGNALS, (signal.SIGINT, signal.SIGTERM))
         finally:
             setattr(signal, "SIGHUP", saved)
             importlib.reload(here)

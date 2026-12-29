@@ -16,6 +16,7 @@ from remote_run import config, helper, machine as machine_mod, reports, snapshot
 from remote_run.commands import Command
 from remote_run.config import Machine, Repo
 from remote_run.helper import Channel, FileLock
+from remote_run.here import CANCEL_SIGNALS
 from remote_run.snapshot import Snapshot
 from remote_run.timing import Timing
 from remote_run.worktree import GitError, Worktree
@@ -55,11 +56,6 @@ _SECRET_WORDS = (
     "CREDENTIAL",
     "PRIVATE",
     "API_KEY",
-)
-_CANCEL_SIGNALS = tuple(
-    sig
-    for name in ("SIGINT", "SIGTERM", "SIGHUP")
-    if (sig := getattr(signal, name, None)) is not None
 )
 
 
@@ -392,7 +388,7 @@ def run_on(
 
     try:
         if is_main:
-            for sig in _CANCEL_SIGNALS:
+            for sig in CANCEL_SIGNALS:
                 previous_handlers[sig] = signal.getsignal(sig)
                 signal.signal(sig, _handle_signal)
 

@@ -107,6 +107,16 @@ class StopTests(unittest.TestCase):
         p.stderr.close()
         self.assertEqual(p.wait(timeout=15), 0)
 
+    def test_nohup_outlives_the_terminal(self) -> None:
+        self.box.write("slow", "1")
+        for where in (("--here",), ("--on", "laptop")):
+            with self.subTest(where=where):
+                before = len(self.box.calls())
+                p = self.box.start(*where, "--", "./gradlew", "build", wrapper=("nohup",))
+                self.box.wait_for(lambda: len(self.box.calls()) > before)
+                p.send_signal(signal.SIGHUP)
+                self.assertEqual(self.box.finish(p).returncode, 0)
+
     def test_time_limit(self) -> None:
         self.box.config(machine={"max_minutes": 0.02})
         self.box.write("slow", "60")

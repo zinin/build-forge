@@ -1050,6 +1050,7 @@ class Sandbox:
         timing: Timing = FAST,
         stdout_pipe: bool = False,
         stderr_pipe: bool = False,
+        wrapper: Sequence[str] = (),
     ) -> subprocess.Popen[str]:
         self._run_counter += 1
         prefix = self._runs_dir / f"run-{self._run_counter}"
@@ -1064,7 +1065,7 @@ class Sandbox:
         payload = json.dumps({"argv": list(args), "timing": dataclasses.asdict(timing)})
         with open(in_path, "rb") as in_fh, open(out_path, "wb") as out_fh, open(err_path, "wb") as err_fh:
             proc = subprocess.Popen(
-                [sys.executable, str(self._runner_path), payload],
+                [*wrapper, sys.executable, str(self._runner_path), payload],
                 cwd=self.repo if cwd is None else Path(cwd),
                 env=child_env,
                 stdin=in_fh,

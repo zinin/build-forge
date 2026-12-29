@@ -9,10 +9,12 @@ from typing import Any, Callable, Sequence
 
 from remote_run.timing import Timing
 
-_FORWARDED_SIGNALS = tuple(
+# These cancel a run. Under nohup SIGHUP is not one of them: it is ignored, so that the run outlives the terminal
+CANCEL_SIGNALS = tuple(
     sig
     for name in ("SIGINT", "SIGTERM", "SIGHUP")
     if (sig := getattr(signal, name, None)) is not None
+    and not (name == "SIGHUP" and signal.getsignal(sig) is signal.SIG_IGN)
 )
 
 
@@ -52,7 +54,7 @@ def run(
 
     try:
         if is_main:
-            for sig in _FORWARDED_SIGNALS:
+            for sig in CANCEL_SIGNALS:
                 previous_handlers[sig] = signal.getsignal(sig)
                 signal.signal(sig, _handle)
 
