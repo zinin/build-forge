@@ -558,6 +558,28 @@ class SnapshotTests(unittest.TestCase):
         self.assertIn("off", links)
         self.assertIn("lib", links)
 
+    def test_stray_file_in_an_uninitialized_submodule_is_left_out(self) -> None:
+        self._setup_submodules()
+        recorded = self.box.git("rev-parse", "HEAD:off").strip()
+        self.box.write("off/stray.txt", "s")
+        self.assertNotIn("off/stray.txt", self.sent())
+        links = _read_bare_gitlinks(self.box, self._bare_for(""), "refs/snapshots/snap")
+        self.assertEqual(links["off"], recorded)
+
+    def test_directory_replaced_by_a_symlink_is_sent_as_the_symlink(self) -> None:
+        self.box.write("mod/inner.txt", "1")
+        self.box.write("mod/deep/inner.txt", "2")
+        self.box.git("add", "-A")
+        self.box.git("commit", "-qm", "a directory")
+        (self.box.repo / "mod").rename(self.box.repo / "moved")
+        (self.box.repo / "mod").symlink_to("moved")
+
+        files = self.sent()
+        self.assertEqual(
+            {name: data for name, data in files.items() if name.startswith("mo")},
+            {"mod": b"moved", "moved/inner.txt": b"1", "moved/deep/inner.txt": b"2"},
+        )
+
     def test_symlinked_submodule_path_is_rejected(self) -> None:
         self._setup_submodules()
         lib_dir = self.box.repo / "lib"

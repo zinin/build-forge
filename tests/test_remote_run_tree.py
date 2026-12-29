@@ -1084,6 +1084,26 @@ class TreeTests(unittest.TestCase):
                         self.keep,
                     )
 
+    def test_staged_swap_of_file_and_directory_keeps_the_tree_and_its_cache(self) -> None:
+        self.box.write("dir_to_file/inner.txt", "old\n")
+        self.box.write("file_to_dir", "old\n")
+        self.box.git("add", "-A")
+        self.box.git("commit", "-qm", "a directory and a file")
+        self.transfer()
+        cache = self.tree / "build" / "cache"
+        cache.parent.mkdir(exist_ok=True)
+        cache.write_text("cached\n", encoding="utf-8")
+
+        for name, replacement in (("dir_to_file", "dir_to_file"), ("file_to_dir", "file_to_dir/inner.txt")):
+            with self.subTest(replaced=name):
+                self.box.git("rm", "-rq", name)
+                self.box.write(replacement, "new\n")
+                self.box.git("add", name)
+                self.assertIsNone(self.transfer())
+                self.assertEqual(self.files(self.tree), self.files(self.box.repo))
+                self.assertEqual(self.box.git("ls-files", cwd=self.tree), self.box.git("ls-files"))
+                self.assertTrue(cache.exists())
+
     def test_unignored_keep_directory_is_preserved_without_rebuild(self) -> None:
         # .gitignore only ignores build/, NOT .kotlin/
         self.assertIsNone(self.transfer())

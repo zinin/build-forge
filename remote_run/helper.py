@@ -1262,7 +1262,8 @@ def _lay_out_once(
         if staged_added:
             add_payload = b"\x00".join(p.encode("utf-8") for p in staged_added) + b"\x00"
             _run_git(
-                [*g, "update-index", "--add", "-z", "--stdin"],
+                # --replace: the new file may stand where HEAD has a directory, or the other way round
+                [*g, "update-index", "--add", "--replace", "-z", "--stdin"],
                 cwd=part_dir,
                 label="update-index",
                 env=env,

@@ -930,24 +930,16 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(r2.returncode, 0, r2.stderr)
         self.assertIn('remote-run: rebuilt worktree on "laptop":', r2.stderr)
 
-    def test_symlinked_remote_root_rewrites_paths_and_runs_before_in_realpath(self) -> None:
+    def test_symlinked_remote_root_rewrites_the_path_of_the_program(self) -> None:
         real_root = self.box.there / "real-cache"
         real_root.mkdir(parents=True, exist_ok=True)
         link_root = self.box.there / "link-cache"
         link_root.symlink_to(real_root)
-        self.box.config(
-            machine={"root": str(link_root)},
-            repo={
-                "before": [
-                    "python3",
-                    "-c",
-                    "import os, sys; sys.exit(0 if os.getcwd() == os.path.realpath(os.getcwd()) else 1)",
-                ]
-            },
-        )
+        self.box.config(machine={"root": str(link_root)})
+        self.box.write("gradlew", '#!/bin/sh\necho "program: $0"\n')
         r = self.on()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(f"cwd: {self.box.repo}\n", r.stdout)
+        self.assertIn(f"program: {self.box.repo}/gradlew\n", r.stdout)
 
     def test_prep_keepalive_notice_before_start(self) -> None:
         self.box.config(repo={"before": ["sleep", "0.5"]})

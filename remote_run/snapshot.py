@@ -321,6 +321,16 @@ def _prepare_part(
     )
 
 
+def _behind_symlink(root: Path, directory: str, known: dict[str, bool]) -> bool:
+    """Whether the way to `directory` goes through a symlink: for git the tracked files behind it are deleted."""
+    if not directory:
+        return False
+    if directory not in known:
+        parent = os.path.dirname(directory)
+        known[directory] = _behind_symlink(root, parent, known) or os.path.islink(root / directory)
+    return known[directory]
+
+
 def _build_part(prepared: _PreparedPart, store: Path) -> list[Part]:
     child_commits: list[tuple[str, str]] = []
     descendant_parts: list[Part] = []
@@ -378,9 +388,13 @@ def _build_part(prepared: _PreparedPart, store: Path) -> list[Part]:
             raise Unsupported(f"embedded git repository at {display}")
 
     existing_real_files: list[bytes] = []
+    known_links: dict[str, bool] = {}
     for rel_b in prepared.real_files:
+        rel = os.fsdecode(rel_b)
+        if _behind_symlink(prepared.worktree.root, os.path.dirname(rel), known_links):
+            continue
         try:
-            st = os.lstat(prepared.worktree.root / os.fsdecode(rel_b))
+            st = os.lstat(prepared.worktree.root / rel)
         except OSError:
             continue
         if not stat.S_ISDIR(st.st_mode):
@@ -426,6 +440,7 @@ def _build_part(prepared: _PreparedPart, store: Path) -> list[Part]:
                 *base_args,
                 "update-index",
                 "--add",
+                "--replace",  # stray files in the directory of an uninitialized submodule are not sent
                 "--cacheinfo",
                 "160000",
                 oid,
