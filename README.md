@@ -222,7 +222,7 @@ settings (the background-build polling protocol relies on Claude Code ≥ 2.1.21
 ### Heavy runs on another machine (optional)
 
 `remote-run -- <build command>` (shipped in `bin/remote-run`, placed on `PATH` by Claude
-Code) offloads heavy Gradle or Cargo commands over SSH to whichever of your own machines
+Code and Antigravity) offloads heavy Gradle or Cargo commands over SSH to whichever of your own machines
 has room for them. By default the first heavy run stays on the local machine and
 concurrent heavy runs go to the first configured machine that fits (reachable over SSH,
 free slot, load below limit, enough free memory and disk, not on battery, and matching
@@ -230,8 +230,8 @@ free slot, load below limit, enough free memory and disk, not on battery, and ma
 streams live with remote paths rewritten to local paths, configured report directories are
 copied back on both success and failure, and exit code `75` reports a missing result
 (lost connection, timeout, or `--on` target unavailable) that is safe to retry. In Claude
-Code, a `PreToolUse` hook (`claude-hooks/hooks.json`) intercepts direct heavy build calls
-and asks the agent to re-run them through `remote-run`.
+Code and Antigravity, a `PreToolUse` hook (`claude-hooks/hooks.json` and `hooks.json`)
+intercepts direct heavy build calls and asks the agent to re-run them through `remote-run`.
 
 - **Requirements:**
   - **Local machine:** Linux, Python 3.11+ (`tomllib`), `git` 2.41+, and OpenSSH (`ssh`).
@@ -276,6 +276,11 @@ and asks the agent to re-run them through `remote-run`.
     "autoMode": { "environment": ["$defaults", "laptop.example is my own machine. remote-run sends the working trees of the repositories listed in ~/.config/build-forge/remote.toml there to build and test them."] }
   }
   ```
+- **Antigravity personal settings:** add `"command(remote-run)"` to `permissions.allow` in
+  `~/.gemini/antigravity-cli/settings.json`. Install the plugin with `agy plugin install`:
+  `agy` puts the `bin/` of a globally installed plugin on `PATH`, but not that of a copy in
+  `.agents/plugins/`. With the terminal sandbox on, `remote-run` needs `BypassSandbox: true`,
+  because it uses SSH and files outside the workspace.
 
 ## Notes
 

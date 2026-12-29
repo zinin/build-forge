@@ -1,0 +1,16 @@
+{
+  "build-forge-remote-run": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"$HOME/.config/build-forge/remote.toml\" ] || { echo '{\"decision\": \"allow\"}'; exit 0; }; exec ./bin/remote-run hook --agy",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

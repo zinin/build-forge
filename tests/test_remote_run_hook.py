@@ -449,5 +449,77 @@ class HookTests(unittest.TestCase):
         self.assertEqual((r_cli.returncode, r_cli.stderr), (0, ""))
 
 
+class AntigravityHookTests(unittest.TestCase):
+    """The same decision in Antigravity's protocol: JSON on stdout, exit code always 0."""
+
+    def setUp(self) -> None:
+        self.box = Sandbox()
+        self.addCleanup(self.box.close)
+        self.box.config()
+
+    def payload(self, command: str, *, tool: str = "run_command") -> str:
+        return json.dumps(
+            {
+                "toolCall": {
+                    "id": "toolu_01",
+                    "name": tool,
+                    "args": {"CommandLine": command, "WaitMsBeforeAsync": 5000, "toolSummary": "Build"},
+                },
+                "stepIdx": 19,
+                "hookEventName": "PreToolUse",
+                "cwd": str(self.box.repo),
+                "workspacePaths": [str(self.box.repo)],
+            }
+        )
+
+    def decision(self, stdin: str) -> dict[str, str]:
+        r = self.box.run("hook", "--agy", stdin=stdin)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        return json.loads(r.stdout)
+
+    def test_direct_heavy_build_is_denied_with_the_hint(self) -> None:
+        got = self.decision(self.payload("./gradlew build"))
+        self.assertEqual(got["decision"], "deny")
+        self.assertIn('Insert "remote-run -- " right before the build command', got["reason"])
+        self.assertIn("BypassSandbox: true", got["reason"])
+
+    def test_everything_else_keeps_the_usual_permissions(self) -> None:
+        # "allow" hands the call over to agy's own rules, "auto_approve" would skip them
+        for stdin in (
+            self.payload("./gradlew test --tests A"),
+            self.payload("remote-run -- ./gradlew build"),
+            self.payload("./gradlew build", tool="write_to_file"),
+            "not json",
+            "[]",
+            "{}",
+            '{"toolCall": {"name": "run_command"}}',
+        ):
+            with self.subTest(stdin=stdin[:90]):
+                self.assertEqual(self.decision(stdin), {"decision": "allow"})
+
+    def test_command_from_the_plugin_file(self) -> None:
+        (group,) = json.loads((REPO_ROOT / "hooks.json").read_text(encoding="utf-8")).values()
+        (entry,) = group["PreToolUse"]
+        (handler,) = entry["hooks"]
+        self.assertEqual((entry["matcher"], handler["type"]), ("run_command", "command"))
+
+        def _registered() -> str:
+            r = subprocess.run(
+                ["sh", "-c", handler["command"]],
+                cwd=REPO_ROOT,  # agy runs a plugin's hooks in the plugin's own directory
+                env={"HOME": str(self.box.here), "PATH": os.environ["PATH"], "LANG": "C.UTF-8"},
+                input=self.payload("./gradlew build"),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual((r.returncode, r.stderr), (0, ""))
+            return json.loads(r.stdout)["decision"]
+
+        self.assertEqual(_registered(), "deny")
+        self.box.config_path.unlink()
+        self.assertEqual(_registered(), "allow")
+
+
 if __name__ == "__main__":
     unittest.main()

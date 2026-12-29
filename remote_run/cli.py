@@ -291,9 +291,7 @@ def main(argv: Sequence[str] | None = None, *, timing: Timing = Timing()) -> int
         return _status(args, timing=timing)
 
     if args and args[0] == "hook":
-        if len(args) > 1:
-            return 1
-        return hook.run(sys.stdin, sys.stderr)
+        return hook.main(args[1:])
 
     previous: dict[int, Any] = {}
 

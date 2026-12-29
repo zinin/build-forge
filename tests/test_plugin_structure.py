@@ -212,6 +212,9 @@ class TestPluginStructure(unittest.TestCase):
         self.assertEqual(bash_hooks[0].get("type"), "command")
         self.assertEqual(bash_hooks[0].get("timeout"), 10)
         self.assertIn("remote-run", bash_hooks[0].get("command", ""))
+        # Antigravity reads hooks.json from the plugin root, in a format of its own
+        (agy_group,) = json.loads((REPO_ROOT / "hooks.json").read_text(encoding="utf-8")).values()
+        self.assertEqual([entry["matcher"] for entry in agy_group["PreToolUse"]], ["run_command"])
 
     def test_no_root_agents_dir(self):
         self.assertFalse(
@@ -620,6 +623,7 @@ class TestPluginStructure(unittest.TestCase):
             '"autoMode"',
             "remote.example.toml",
             "remote-run status",
+            "command(remote-run)",
         ):
             self.assertIn(marker, readme, "Missing %r in README.md" % (marker,))
 

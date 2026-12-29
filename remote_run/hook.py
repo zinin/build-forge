@@ -5,9 +5,10 @@ import os
 import posixpath
 import re
 import shlex
+import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, TextIO
+from typing import Literal, Sequence, TextIO
 
 from remote_run import commands, config, worktree
 
@@ -81,6 +82,10 @@ _HINT = (
     "This heavy build should go through remote-run.\n"
     'Insert "remote-run -- " right before the build command and repeat everything else unchanged.\n'
     'If the run must stay local, use "remote-run --here -- " instead.\n'
+)
+_HINT_AGY = _HINT + (
+    "remote-run needs SSH and files outside the workspace:"
+    " when run_command offers BypassSandbox, pass BypassSandbox: true.\n"
 )
 
 
@@ -505,68 +510,80 @@ def parse(command: str) -> SimpleCall | None:
     return found
 
 
-def _evaluate(payload: dict[str, Any], stderr: TextIO) -> int:
-    tool_input = payload.get("tool_input")
-    if not isinstance(tool_input, dict):
-        return 0
-
-    command = tool_input.get("command")
+def _is_direct_heavy_build(command: object, cwd_raw: object) -> bool:
     if not isinstance(command, str) or not command.strip():
-        return 0
-
-    cwd_raw = payload.get("cwd")
+        return False
     if not isinstance(cwd_raw, str) or not cwd_raw.strip():
-        return 0
+        return False
 
     call = parse(command)
     if call is None:
-        return 0
+        return False
 
     try:
         cfg = config.load()
     except config.ConfigError:
-        return 0
+        return False
     if cfg is None:
-        return 0
+        return False
 
     base_cwd = Path(cwd_raw)
     target_cwd = base_cwd / call.directory if call.directory is not None else base_cwd
     if not target_cwd.is_dir():
-        return 0
+        return False
 
     wt = worktree.find(target_cwd)
     if wt is None:
-        return 0
+        return False
 
     repo = cfg.repo_for(wt)
     if repo is None:
-        return 0
+        return False
 
     try:
         resolved = commands.resolve(call.argv, target_cwd, wt.root)
     except commands.Refused:
-        return 0
+        return False
 
-    verdict = commands.classify(resolved, repo, target_cwd, wt.root)
-    if not verdict.heavy:
-        return 0
-
-    stderr.write(_HINT)
-    stderr.flush()
-    return 2
+    return commands.classify(resolved, repo, target_cwd, wt.root).heavy
 
 
 def run(stdin: TextIO, stderr: TextIO) -> int:
+    """PreToolUse of Claude Code: code 2 stops the call, code 1 is a failure of the hook and stops nothing."""
     try:
-        raw = stdin.read()
-        payload = json.loads(raw)
+        payload = json.loads(stdin.read())
+        if not isinstance(payload, dict):
+            return 1
+        tool_input = payload.get("tool_input")
+        if not isinstance(tool_input, dict):
+            return 0
+        if not _is_direct_heavy_build(tool_input.get("command"), payload.get("cwd")):
+            return 0
+        stderr.write(_HINT)
+        stderr.flush()
+        return 2
     except Exception:
         return 1
 
-    if not isinstance(payload, dict):
-        return 1
 
+def run_agy(stdin: TextIO, stdout: TextIO) -> int:
+    """PreToolUse of Antigravity: the decision is JSON on stdout, and "allow" leaves the call to its own rules."""
+    decision = {"decision": "allow"}
     try:
-        return _evaluate(payload, stderr)
+        payload = json.loads(stdin.read())
+        call = payload["toolCall"]
+        if call["name"] == "run_command" and _is_direct_heavy_build(call["args"]["CommandLine"], payload["cwd"]):
+            decision = {"decision": "deny", "reason": _HINT_AGY.strip()}
     except Exception:
+        pass  # a failure of the hook stops nothing
+    stdout.write(json.dumps(decision) + "\n")
+    stdout.flush()
+    return 0
+
+
+def main(args: Sequence[str]) -> int:
+    if list(args) == ["--agy"]:
+        return run_agy(sys.stdin, sys.stdout)
+    if args:
         return 1
+    return run(sys.stdin, sys.stderr)
