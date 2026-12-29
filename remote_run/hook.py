@@ -100,7 +100,7 @@ class _Token:
 
 class _ShellLexer(shlex.shlex):
     def __init__(self, command: str) -> None:
-        super().__init__(command, posix=True, punctuation_chars="();<>|&")
+        super().__init__(command, posix=True, punctuation_chars="();<>|&`")
         self.whitespace = " \t\r"
         self.whitespace_split = True
 
@@ -443,9 +443,16 @@ def parse(command: str) -> SimpleCall | None:
         return None
 
     current_dir: str | None = None
+    cd_conditional = False
+    dir_unknown = False
     found: SimpleCall | None = None
 
     for raw_tokens, sep_before, sep_after in segments:
+        if sep_before in (";", "\n", "||") and cd_conditional:
+            dir_unknown = True
+        if sep_before == "||" and current_dir is not None:
+            dir_unknown = True
+
         words = _strip_redirections(raw_tokens)
         if words is None:
             return None
@@ -464,6 +471,8 @@ def parse(command: str) -> SimpleCall | None:
         if prog == "cd":
             if had_wrapper or sep_before in ("|", "||") or sep_after in ("|", "||"):
                 return None
+            if sep_before == "&&" and sep_after in (";", "\n"):
+                return None
             if len(cmd) != 2:
                 return None
             target_tok = cmd[1]
@@ -477,10 +486,16 @@ def parse(command: str) -> SimpleCall | None:
                 or (not target_tok.quoted and any(ch in target for ch in ("*", "?", "[")))
             ):
                 return None
+            if dir_unknown and not target.startswith("/"):
+                return None
             current_dir = target if current_dir is None else posixpath.join(current_dir, target)
+            dir_unknown = False
+            cd_conditional = sep_before == "&&"
             continue
 
         if _is_build_program(prog):
+            if dir_unknown:
+                return None
             if any("$" in tok.value or "`" in tok.value for tok in cmd):
                 return None
             if found is not None:

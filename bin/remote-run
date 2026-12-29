@@ -8,7 +8,14 @@ _ROOT = str(pathlib.Path(__file__).resolve().parent.parent)
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from remote_run.cli import main
-
 if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "hook":
+        if len(sys.argv) > 2:
+            sys.exit(1)
+        from remote_run import hook
+
+        sys.exit(hook.run(sys.stdin, sys.stderr))
+
+    from remote_run.cli import main
+
     sys.exit(main())

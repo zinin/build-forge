@@ -89,6 +89,14 @@ class ParseTests(unittest.TestCase):
                 hook.SimpleCall(None, ("./gradlew", "build")),
             ),
             (
+                "echo '`foo`' && ./gradlew build",
+                hook.SimpleCall(None, ("./gradlew", "build")),
+            ),
+            (
+                'export JAVA_HOME=/x && cd app && ../gradlew build; echo "exit $?"',
+                hook.SimpleCall("app", ("../gradlew", "build")),
+            ),
+            (
                 "./gradlew test --max-workers 4 > out.log 2>&1",
                 hook.SimpleCall(None, ("./gradlew", "test", "--max-workers", "4")),
             ),
@@ -170,6 +178,9 @@ class ParseTests(unittest.TestCase):
             './gradlew "$(echo build)"',
             "./gradlew $(echo build)",
             "./gradlew `echo build`",
+            './gradlew "`echo build`"',
+            "echo `ls; ./gradlew build; ls`",
+            "OUT=`cd app && ../gradlew build; echo ok`",
             "./$DIR/gradlew build",
             "cd $DIR && ./gradlew build",
             'cd "$DIR" && ./gradlew build',
@@ -181,6 +192,10 @@ class ParseTests(unittest.TestCase):
             "cd app* && ./gradlew build",
             "cd app || ./gradlew build",
             "cd app | ./gradlew build",
+            "test -d app && cd app; ./gradlew build",
+            "test -d app && cd app\n./gradlew build",
+            "test -d app && cd app && echo ok; ./gradlew build",
+            "cd app && echo ok || ./gradlew build",
             "./gradlew build && ./gradlew check",
             "./gradlew test --tests A && ./gradlew build",
             "./gradlew build\ncargo test --workspace",
@@ -341,6 +356,97 @@ class HookTests(unittest.TestCase):
         result = self.box.run("hook", "unexpected", stdin="{}")
         self.assertEqual(result.returncode, 1)
         self.assertNotIn("remote-run: exit ", result.stderr)
+
+    def test_backtick_substitutions_and_conditional_cd(self) -> None:
+        for command in (
+            "echo `ls; ./gradlew build; ls`",
+            "OUT=`cd app && ../gradlew build; echo ok`",
+            './gradlew "`echo build`"',
+            "test -d app && cd app; ./gradlew build",
+            "test -d app && cd app; ../gradlew build",
+            "test -d app && cd app\n./gradlew build",
+            "test -d app && cd app && echo ok; ./gradlew build",
+        ):
+            with self.subTest(command=command):
+                result = self.hook(command)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+
+        quoted_backtick = self.hook("echo '`foo`' && ./gradlew build")
+        self.assertEqual(quoted_backtick.returncode, 2)
+
+    def test_non_linux_and_missing_tomllib_pass_silently(self) -> None:
+        payload = json.dumps(
+            {"cwd": str(self.box.repo), "tool_input": {"command": "./gradlew build"}}
+        )
+        with self.box.path_env():
+            for platform in ("darwin", "win32"):
+                with self.subTest(platform=platform):
+                    stderr = io.StringIO()
+                    with mock.patch("remote_run.config.sys.platform", platform):
+                        code = hook.run(io.StringIO(payload), stderr)
+                    self.assertEqual((code, stderr.getvalue()), (0, ""))
+
+            stderr = io.StringIO()
+            with mock.patch("remote_run.config.tomllib", None):
+                code = hook.run(io.StringIO(payload), stderr)
+            self.assertEqual((code, stderr.getvalue()), (0, ""))
+
+    def test_hook_without_fcntl_passes_silently_and_skips_heavy_imports(self) -> None:
+        payload = json.dumps(
+            {"cwd": str(self.box.repo), "tool_input": {"command": "./gradlew build"}}
+        )
+        env = {
+            "HOME": str(self.box.here),
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "PYTHONPATH": str(REPO_ROOT),
+            "LANG": "C.UTF-8",
+        }
+
+        # 1. bin/remote-run hook fast-path avoids importing remote_run.helper (and fcntl)
+        bin_script = (
+            "import runpy, sys\n"
+            "sys.modules['fcntl'] = None\n"
+            "sys.platform = 'win32'\n"
+            f"sys.argv = [{str(REPO_ROOT / 'bin' / 'remote-run')!r}, 'hook']\n"
+            "try:\n"
+            f"    runpy.run_path({str(REPO_ROOT / 'bin' / 'remote-run')!r}, run_name='__main__')\n"
+            "except SystemExit as exc:\n"
+            "    assert 'remote_run.helper' not in sys.modules, 'helper should not be imported for hook'\n"
+            "    sys.exit(exc.code)\n"
+        )
+        r_bin = subprocess.run(
+            ["python3", "-c", bin_script],
+            cwd=self.box.repo,
+            env=env,
+            input=payload,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual((r_bin.returncode, r_bin.stderr), (0, ""))
+
+        # 2. remote_run.cli.main(['hook']) is also import-safe when fcntl is unavailable
+        cli_script = (
+            "import sys\n"
+            "sys.modules['fcntl'] = None\n"
+            "sys.platform = 'darwin'\n"
+            "from remote_run import cli\n"
+            "sys.exit(cli.main(['hook']))\n"
+        )
+        r_cli = subprocess.run(
+            ["python3", "-c", cli_script],
+            cwd=self.box.repo,
+            env=env,
+            input=payload,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual((r_cli.returncode, r_cli.stderr), (0, ""))
 
 
 if __name__ == "__main__":

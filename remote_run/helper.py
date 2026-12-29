@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import errno
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import fnmatch
 import functools
 import hashlib
@@ -30,6 +33,8 @@ class FileLock:
     def acquire(self, *, shared: bool = False, wait: float = 1.0) -> bool:
         if self._fd is not None:
             raise RuntimeError(f"lock already held: {self.path}")
+        if fcntl is None:
+            raise OSError("fcntl is unavailable on this platform")
 
         op = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
         deadline = time.monotonic() + max(0.0, wait)
@@ -235,6 +240,8 @@ def discharging(power_supply: Optional[str] = None) -> bool:
 
 
 def is_locked(path: str) -> bool:
+    if fcntl is None:
+        return False
     try:
         fd = os.open(os.fspath(path), os.O_RDONLY | os.O_CLOEXEC)
     except (FileNotFoundError, NotADirectoryError):
