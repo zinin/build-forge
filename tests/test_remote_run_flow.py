@@ -8,14 +8,18 @@ import shutil
 import signal
 import stat
 import subprocess
+import tempfile
+import threading
+import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
 from typing import Callable
 from unittest import mock
 
-from remote_run import cli, config, machine, session, snapshot, worktree
+from remote_run import cli, config, journal, machine, session, snapshot, worktree
 from remote_run.helper import FileLock
+from remote_run.timing import Timing
 from tests.remote_fakes import FAST, Sandbox
 
 BUILD = ("--", "./gradlew", "build")
@@ -680,6 +684,202 @@ class FlowTests(unittest.TestCase):
             os.chdir(orig_cwd)
         self.assertEqual((rc, stderr_buf.getvalue().splitlines()[-1]), (75, "remote-run: exit 75"))
         self.assertIn("boom", stderr_buf.getvalue())
+
+    def test_acquire_shared_tree_lock_emits_waiting_notice(self) -> None:
+        lock_path = self.box.here / "trees" / "wait-notice.lock"
+        holder = FileLock(str(lock_path))
+        waiter = FileLock(str(lock_path))
+        self.addCleanup(holder.release)
+        self.addCleanup(waiter.release)
+        self.assertTrue(holder.acquire(shared=False, wait=0))
+
+        def _release_soon() -> None:
+            time.sleep(0.5)
+            holder.release()
+
+        t = threading.Thread(target=_release_soon)
+        stderr_buf = io.StringIO()
+        t.start()
+        try:
+            with mock.patch("sys.stderr", stderr_buf):
+                cli._acquire_shared_tree_lock(waiter, Timing(notice=0.15))
+        finally:
+            t.join(timeout=5.0)
+        self.assertIn("remote-run: still waiting for worktree lock", stderr_buf.getvalue())
+
+    def test_journal_handles_surrogate_escape_and_non_oserror(self) -> None:
+        journal.append(
+            {
+                "tasks": ["build"],
+                "where": "here",
+                "reason": "bad \udcff path",
+                "code": 0,
+            }
+        )
+        entries = journal.last(1)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["reason"], "bad ? path")
+
+        wt = worktree.find(self.box.repo)
+        assert wt is not None
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(
+                journal,
+                "append",
+                side_effect=UnicodeEncodeError("utf-8", "\udcff", 0, 1, "surrogates"),
+            ),
+            mock.patch("sys.stderr", stderr_buf),
+        ):
+            cli._record_journal(
+                wt=wt,
+                tasks=["build"],
+                where="here",
+                reason="ok",
+                skipped=[],
+                slot=False,
+                transfer_sec=0.0,
+                run_sec=0.1,
+                code=0,
+            )
+        self.assertIn("remote-run: could not write journal:", stderr_buf.getvalue())
+
+    def test_snapshot_oserror_refuses_cleanly_under_on_and_falls_back_in_auto(self) -> None:
+        fit_probe = [
+            machine.Probe(
+                machine=config.Machine(
+                    name="laptop",
+                    ssh="laptop.example",
+                    root=str(self.box.there / "cache"),
+                    max_load=1000,
+                ),
+                load=0.2,
+                cpus=12,
+                memory_gib=42.0,
+                disk_gib=500.0,
+                slots_free=1,
+                git="2.45.0",
+            )
+        ]
+        orig_cwd = os.getcwd()
+        os.chdir(self.box.repo)
+        try:
+            for target_obj, attr_name in (
+                (tempfile, "TemporaryDirectory"),
+                (snapshot, "take"),
+            ):
+                with self.subTest(source=f"{target_obj.__name__}.{attr_name}"):
+                    # --on laptop -> clean 75 refusal, no traceback
+                    stderr_on = io.StringIO()
+                    with (
+                        mock.patch.object(machine, "probe_all", return_value=fit_probe),
+                        mock.patch.object(
+                            target_obj,
+                            attr_name,
+                            side_effect=OSError("No space left on device"),
+                        ),
+                        mock.patch("sys.stderr", stderr_on),
+                    ):
+                        rc_on = cli.main(["--on", "laptop", *BUILD], timing=FAST)
+                    err_on = stderr_on.getvalue()
+                    self.assertEqual(rc_on, 75)
+                    self.assertIn('"laptop" did not start: No space left on device', err_on)
+                    self.assertNotIn("Traceback", err_on)
+                    self.assertEqual(err_on.splitlines()[-1], "remote-run: exit 75")
+
+                    # auto-offload -> fallback locally with snapshot failed, no traceback, no leaked tempdir
+                    stderr_auto = io.StringIO()
+                    with (
+                        self.box.busy_here(),
+                        mock.patch.object(machine, "probe_all", return_value=fit_probe),
+                        mock.patch.object(
+                            target_obj,
+                            attr_name,
+                            side_effect=OSError("No space left on device"),
+                        ),
+                        mock.patch.object(cli, "_run_here", return_value=0),
+                        mock.patch("sys.stderr", stderr_auto),
+                    ):
+                        rc_auto = cli.main(list(BUILD), timing=FAST)
+                    err_auto = stderr_auto.getvalue()
+                    self.assertEqual(rc_auto, 0)
+                    self.assertIn("remote-run: running here: snapshot failed: No space left on device", err_auto)
+                    self.assertNotIn("Traceback", err_auto)
+                    self.assertEqual(list(self.box._tmp_dir.glob("remote-run-snap-*")), [])
+        finally:
+            os.chdir(orig_cwd)
+
+    def test_failing_before_output_goes_to_stderr_not_journal(self) -> None:
+        self.box.config(
+            repo={
+                "before": [
+                    "python3",
+                    "-c",
+                    "import sys; sys.stderr.write('line1\\nSECRET_BEFORE_ERR\\n'); sys.exit(4)",
+                ]
+            }
+        )
+        r_on = self.box.run("--on", "laptop", *BUILD)
+        self.assertEqual(r_on.returncode, 75)
+        self.assertIn("line1; SECRET_BEFORE_ERR", r_on.stderr)
+        for line in r_on.stderr.splitlines():
+            if "SECRET_BEFORE_ERR" in line:
+                self.assertTrue(line.startswith("remote-run: "), line)
+
+        text = self.journal.read_text(encoding="utf-8")
+        self.assertNotIn("SECRET_BEFORE_ERR", text)
+        record = json.loads(text.splitlines()[-1])
+        self.assertEqual(record["reason"], "before command exited with status 4")
+        self.assertEqual(
+            record["skipped"],
+            ['"laptop" did not start: before command exited with status 4'],
+        )
+
+        # Also check auto-offload fallback keeps before stderr out of journal skipped
+        with self.box.busy_here():
+            r_auto = self.box.run(*BUILD)
+        self.assertEqual(r_auto.returncode, 0)
+        self.assertIn("SECRET_BEFORE_ERR", r_auto.stderr)
+        full_journal = self.journal.read_text(encoding="utf-8")
+        self.assertNotIn("SECRET_BEFORE_ERR", full_journal)
+        auto_rec = json.loads(full_journal.splitlines()[-1])
+        self.assertIn(
+            '"laptop" did not start: before command exited with status 4',
+            auto_rec["skipped"],
+        )
+
+    def test_cargo_offload_ignores_local_only_java_home(self) -> None:
+        vals_cargo, _ = session.forwarded(
+            {"JAVA_HOME": "/local/only", "RUSTFLAGS": "-g"}, [], tool="cargo"
+        )
+        self.assertNotIn("JAVA_HOME", vals_cargo)
+        self.assertEqual(vals_cargo["RUSTFLAGS"], "-g")
+
+        vals_explicit, _ = session.forwarded(
+            {"JAVA_HOME": "/local/only"}, ["JAVA_HOME"], tool="cargo"
+        )
+        self.assertEqual(vals_explicit["JAVA_HOME"], "/local/only")
+
+        vals_gradle, _ = session.forwarded({"JAVA_HOME": "/local/only"}, [], tool="gradle")
+        self.assertEqual(vals_gradle["JAVA_HOME"], "/local/only")
+
+        local_only_jdk = self.box.here / "local-only-jdk"
+        (local_only_jdk / "bin").mkdir(parents=True, exist_ok=True)
+        (local_only_jdk / "bin" / "java").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (local_only_jdk / "bin" / "java").chmod(0o755)
+        self.assertFalse((self.box.there / "local-only-jdk").exists())
+
+        r_on = self.box.run("--on", "laptop", "--", "cargo", "test", env={"JAVA_HOME": str(local_only_jdk)})
+        self.assertEqual(r_on.returncode, 0, r_on.stderr)
+        self.assertIn('running on "laptop"', r_on.stderr)
+        self.assertNotIn("JAVA_HOME", r_on.stderr)
+
+        with self.box.busy_here():
+            r_auto = self.box.run("--", "cargo", "test", env={"JAVA_HOME": str(local_only_jdk)})
+        self.assertEqual(r_auto.returncode, 0, r_auto.stderr)
+        self.assertIn('running on "laptop"', r_auto.stderr)
+        self.assertNotIn("JAVA_HOME", r_auto.stderr)
+        self.assertEqual(self.box.calls(), [str(self.box.tree()), str(self.box.tree())])
 
 
 if __name__ == "__main__":

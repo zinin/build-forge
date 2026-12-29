@@ -541,6 +541,104 @@ class SnapshotTests(unittest.TestCase):
         self.box.write("signed-cfg.txt", "ok")
         self.assertEqual(self.sent()["signed-cfg.txt"], b"ok")
 
+    def test_ignored_file_removed_from_index_is_absent_from_snapshot(self) -> None:
+        self._setup_submodules()
+        self.box.write(".gitignore", "build/\n*.local\n")
+        self.box.write("cached.local", "in-head")
+        self.box.git("add", "-f", ".gitignore", "cached.local")
+        self.box.git("commit", "-qm", "track ignored file")
+
+        self.box.git("rm", "--cached", "cached.local")
+        self.box.write("cached.local", "leaked-on-disk")
+
+        files = self.sent()
+        self.assertNotIn("cached.local", files)
+        # Uninitialized submodule gitlink is still preserved in the snapshot
+        links = _read_bare_gitlinks(self.box, self._bare_for(""), "refs/snapshots/snap")
+        self.assertIn("off", links)
+        self.assertIn("lib", links)
+
+    def test_symlinked_submodule_path_is_rejected(self) -> None:
+        self._setup_submodules()
+        lib_dir = self.box.repo / "lib"
+        shutil.rmtree(lib_dir)
+        lib_dir.symlink_to(self.other)
+        with self.assertRaisesRegex(Unsupported, "symlink"):
+            self.take()
+
+        # Also test intermediate directory symlink for a nested submodule path
+        with Sandbox() as box, mock.patch.dict(
+            os.environ,
+            {"HOME": str(box.here), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"},
+        ):
+            sub_origin = _init_sub_origin(box, box.there / "nested-orig", {"f": "1"})
+            box.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub_origin), "dir/sub")
+            box.git("commit", "-qm", "add dir/sub")
+            ext_parent = box.here / "ext-parent"
+            _init_sub_origin(box, ext_parent / "sub", {"evil": "yes"})
+            shutil.rmtree(box.repo / "dir")
+            (box.repo / "dir").symlink_to(ext_parent)
+            wt = worktree.find(box.repo)
+            assert wt is not None
+            with self.assertRaisesRegex(Unsupported, "symlink"):
+                snapshot.take(wt, box.here / "store")
+
+    def test_shallow_repository_and_shallow_submodule_are_rejected(self) -> None:
+        origin = _init_sub_origin(self.box, self.box.here / "shallow-origin", {"a.txt": "1"})
+        (origin / "a.txt").write_text("2", encoding="utf-8")
+        self.box.git("add", "a.txt", cwd=origin)
+        self.box.git("commit", "-qm", "second", cwd=origin)
+
+        shallow = self.box.here / "shallow-clone"
+        self.box.git("clone", "--depth", "1", f"file://{origin}", str(shallow), cwd=self.box.here)
+        self.assertEqual(
+            self.box.git("rev-parse", "--is-shallow-repository", cwd=shallow).strip(),
+            "true",
+        )
+        wt = worktree.find(shallow)
+        assert wt is not None
+        store = self.box.here / "shallow-store"
+        with self.assertRaisesRegex(Unsupported, "shallow"):
+            snapshot.take(wt, store)
+        self.assertFalse(store.exists())
+
+    def test_push_retries_transient_ref_race(self) -> None:
+        self.box.write("retry.txt", "ok")
+        snap = self.take()
+        real_git = snapshot.git
+        attempts = 0
+
+        def _flaky_git(args, cwd, **kwargs):
+            nonlocal attempts
+            if "push" in args:
+                attempts += 1
+                if attempts == 1:
+                    raise GitError("error: cannot lock ref 'refs/tags/v1': reference already exists")
+                if attempts == 2:
+                    raise GitError("fatal: failed to lock ref 'refs/tags/v1'")
+            return real_git(args, cwd, **kwargs)
+
+        with mock.patch.object(snapshot, "git", side_effect=_flaky_git):
+            snapshot.push(snap.parts[0], self.store, str(self.bare), "retried", timeout=20)
+        self.assertEqual(attempts, 3)
+        files = _read_bare_tree(self.box, self.bare, "refs/snapshots/retried")
+        self.assertEqual(files["retry.txt"], b"ok")
+
+        # Exhausting retries raises GitError
+        always_attempts = 0
+
+        def _always_race(args, cwd, **kwargs):
+            nonlocal always_attempts
+            if "push" in args:
+                always_attempts += 1
+                raise GitError("error: cannot lock ref 'refs/tags/v1': reference already exists")
+            return real_git(args, cwd, **kwargs)
+
+        with mock.patch.object(snapshot, "git", side_effect=_always_race):
+            with self.assertRaises(GitError):
+                snapshot.push(snap.parts[0], self.store, str(self.bare), "fail", timeout=20)
+        self.assertEqual(always_attempts, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -922,6 +922,39 @@ class SessionTests(unittest.TestCase):
         self.assertFalse(tree_dir.exists(), "--fresh must wipe tree_dir before make_room()")
         self.assertFalse(meta_path.exists(), "--fresh must clear stale <tree>.json before make_room()")
 
+    def test_rebuilt_worktree_emits_notice(self) -> None:
+        r1 = self.on()
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        (self.box.tree() / ".git" / "HEAD").unlink()
+        r2 = self.on()
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn('remote-run: rebuilt worktree on "laptop":', r2.stderr)
+
+    def test_symlinked_remote_root_rewrites_paths_and_runs_before_in_realpath(self) -> None:
+        real_root = self.box.there / "real-cache"
+        real_root.mkdir(parents=True, exist_ok=True)
+        link_root = self.box.there / "link-cache"
+        link_root.symlink_to(real_root)
+        self.box.config(
+            machine={"root": str(link_root)},
+            repo={
+                "before": [
+                    "python3",
+                    "-c",
+                    "import os, sys; sys.exit(0 if os.getcwd() == os.path.realpath(os.getcwd()) else 1)",
+                ]
+            },
+        )
+        r = self.on()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"cwd: {self.box.repo}\n", r.stdout)
+
+    def test_prep_keepalive_notice_before_start(self) -> None:
+        self.box.config(repo={"before": ["sleep", "0.5"]})
+        r = self.on(timing=replace(FAST, notice=0.15))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('remote-run: still preparing on "laptop"', r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

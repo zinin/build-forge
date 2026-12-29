@@ -19,6 +19,10 @@ except ImportError:
 
 _EMPTY_ENV: Mapping[str, str] = MappingProxyType({})
 
+
+def _empty_env() -> Mapping[str, str]:
+    return _EMPTY_ENV
+
 _TOP_KEYS = frozenset({"local", "machine", "repo"})
 _LOCAL_KEYS = frozenset({"keep_first", "max_load", "lock"})
 _MACHINE_KEYS = frozenset(
@@ -82,7 +86,7 @@ class Machine:
     min_free_memory_gib: float = 0.0
     min_free_disk_gib: float = 0.0
     max_minutes: float = 60.0
-    env: Mapping[str, str] = _EMPTY_ENV
+    env: Mapping[str, str] = field(default_factory=_empty_env)
 
     def __post_init__(self) -> None:
         if not isinstance(self.env, MappingProxyType):
@@ -148,7 +152,10 @@ def _require_number(
 ) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ConfigError(f"{key}: expected a number")
-    result = float(value)
+    try:
+        result = float(value)
+    except OverflowError as exc:
+        raise ConfigError(f"{key}: must be a finite number") from exc
     if not math.isfinite(result):
         raise ConfigError(f"{key}: must be a finite number")
     if strictly_positive and result <= 0:
@@ -174,13 +181,20 @@ def _parse_local_path(value: object, key: str, *, allow_root: bool = True) -> Pa
     text = _require_nonempty_str(value, key)
     if not (text.startswith("/") or text.startswith("~")):
         raise ConfigError(f"{key}: must be an absolute path")
-    expanded = Path(text).expanduser()
+    try:
+        expanded = Path(text).expanduser()
+    except RuntimeError as exc:
+        raise ConfigError(f"{key}: cannot expand path {text!r}: {exc}") from exc
     if not expanded.is_absolute():
         raise ConfigError(f"{key}: must be an absolute path")
     if not allow_root:
         norm = _norm_abs_posix(str(expanded))
-        home = _norm_abs_posix(str(Path.home()))
-        home_resolved = _norm_abs_posix(str(Path.home().resolve()))
+        try:
+            home_path = Path.home()
+        except RuntimeError as exc:
+            raise ConfigError(f"{key}: cannot determine home directory: {exc}") from exc
+        home = _norm_abs_posix(str(home_path))
+        home_resolved = _norm_abs_posix(str(home_path.resolve()))
         if norm == "/":
             raise ConfigError(f"{key}: must name a file, not '/'")
         if norm in (home, home_resolved):
@@ -351,6 +365,17 @@ def _parse_repos(raw: object) -> tuple[Repo, ...]:
                 raise ConfigError(f"{prefix}.local_if: invalid regex {pattern!r}: {exc}") from exc
 
         reports = _require_str_tuple(entry["reports"], f"{prefix}.reports") if "reports" in entry else ()
+        for pattern in reports:
+            if "\x00" in pattern or "\\" in pattern or "\n" in pattern or "\r" in pattern:
+                raise ConfigError(f"{prefix}.reports: invalid report pattern {pattern!r}")
+            norm = pattern.strip()
+            while norm.startswith("./"):
+                norm = norm[2:]
+            norm = norm.rstrip("/")
+            if not norm or norm.startswith("/") or any(
+                part in ("", ".", "..", ".git") for part in norm.split("/")
+            ):
+                raise ConfigError(f"{prefix}.reports: invalid report pattern {pattern!r}")
         keep = _require_str_tuple(entry["keep"], f"{prefix}.keep") if "keep" in entry else ()
         pass_env = (
             _require_str_tuple(entry["pass_env"], f"{prefix}.pass_env")
@@ -398,7 +423,7 @@ def load(path: Path | None = None) -> Config | None:
 
     try:
         data = tomllib.loads(text)
-    except tomllib.TOMLDecodeError as exc:
+    except (tomllib.TOMLDecodeError, RecursionError, ValueError) as exc:
         raise ConfigError(f"invalid TOML in {target}: {exc}") from exc
 
     _check_unknown_keys(data, _TOP_KEYS, "")

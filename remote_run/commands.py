@@ -110,6 +110,8 @@ _CARGO_GLOBAL_LONG_VALUE_OPTS = frozenset({"--color"})
 _LIBTEST_VALUE_OPTS = frozenset(
     {"--test-threads", "--skip", "--logfile", "--format", "--color", "--shuffle-seed", "-Z"}
 )
+_LIBTEST_NON_HEAVY_FLAGS = frozenset({"--list", "--help", "-h"})
+_GRADLE_PROJECT_SYSPROP_PREFIX = "org.gradle.project."
 
 
 def resolve(argv: Sequence[str], cwd: Path, root: Path) -> Command:
@@ -239,13 +241,66 @@ def _has_ancestor_cargo_toml(real_cwd: Path, real_root: Path) -> bool:
         cur = cur.parent
 
 
+def _gradle_local_if_candidates(args: Sequence[str]) -> list[str]:
+    candidates = list(args)
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "-P" and i + 1 < len(args):
+            candidates.append(f"-P{args[i + 1]}")
+            i += 2
+            continue
+        if arg.startswith("-P=") and len(arg) > 3:
+            candidates.append(f"-P{arg[3:]}")
+            i += 1
+            continue
+        if arg == "--project-prop" and i + 1 < len(args):
+            candidates.append(f"-P{args[i + 1]}")
+            i += 2
+            continue
+        if arg.startswith("--project-prop="):
+            candidates.append(f"-P{arg.split('=', 1)[1]}")
+            i += 1
+            continue
+        if arg == "-D" and i + 1 < len(args):
+            val = args[i + 1]
+            if val.startswith(_GRADLE_PROJECT_SYSPROP_PREFIX):
+                candidates.append(f"-P{val[len(_GRADLE_PROJECT_SYSPROP_PREFIX):]}")
+            i += 2
+            continue
+        if arg.startswith("-D") and len(arg) > 2:
+            tail = arg[2:]
+            val = tail[1:] if tail.startswith("=") else tail
+            if val.startswith(_GRADLE_PROJECT_SYSPROP_PREFIX):
+                candidates.append(f"-P{val[len(_GRADLE_PROJECT_SYSPROP_PREFIX):]}")
+            i += 1
+            continue
+        if arg == "--system-prop" and i + 1 < len(args):
+            val = args[i + 1]
+            if val.startswith(_GRADLE_PROJECT_SYSPROP_PREFIX):
+                candidates.append(f"-P{val[len(_GRADLE_PROJECT_SYSPROP_PREFIX):]}")
+            i += 2
+            continue
+        if arg.startswith("--system-prop="):
+            val = arg.split("=", 1)[1]
+            if val.startswith(_GRADLE_PROJECT_SYSPROP_PREFIX):
+                candidates.append(f"-P{val[len(_GRADLE_PROJECT_SYSPROP_PREFIX):]}")
+            i += 1
+            continue
+        if arg in _GRADLE_LONG_VALUE_OPTS or arg in _GRADLE_SHORT_VALUE_OPTS:
+            i += 2
+            continue
+        i += 1
+    return candidates
+
+
 def _classify_gradle(
     args: Sequence[str],
     repo: Repo,
     real_cwd: Path,
     real_root: Path,
 ) -> Verdict:
-    local_reason = _check_local_if(args, repo.local_if)
+    local_reason = _check_local_if(_gradle_local_if_candidates(args), repo.local_if)
     if local_reason is not None:
         return Verdict(heavy=False, reason=local_reason, tasks=())
 
@@ -342,16 +397,19 @@ def _classify_gradle(
     return Verdict(heavy=True, reason=f"heavy Gradle tasks: {', '.join(tasks)}", tasks=tuple(tasks))
 
 
-def _libtest_name(args: Sequence[str]) -> str | None:
-    """The first test name among the arguments that `cargo test` passes on after `--`."""
+def _libtest_local_reason(args: Sequence[str]) -> str | None:
+    """Why arguments after `--` keep `cargo test` local (a test name or query flag), or None."""
     i = 0
     while i < len(args):
-        if args[i] in _LIBTEST_VALUE_OPTS:
+        arg = args[i]
+        if arg in _LIBTEST_VALUE_OPTS:
             i += 2
-        elif args[i].startswith("-"):
+        elif arg in _LIBTEST_NON_HEAVY_FLAGS:
+            return f"option {arg!r} does not run tests"
+        elif arg.startswith("-"):
             i += 1
         else:
-            return args[i]
+            return f"test name {arg!r} narrows cargo test"
     return None
 
 
@@ -383,13 +441,14 @@ def _classify_cargo(
         if arg == "--":
             if subcommand is None:
                 return Verdict(heavy=False, reason="no cargo subcommand specified", tasks=())
-            name = _libtest_name(args[i + 1 :]) if subcommand == "test" else None
-            if name is not None:
-                return Verdict(
-                    heavy=False,
-                    reason=f"test name {name!r} narrows cargo test",
-                    tasks=(subcommand,),
-                )
+            if subcommand == "test":
+                reason = _libtest_local_reason(args[i + 1 :])
+                if reason is not None:
+                    return Verdict(
+                        heavy=False,
+                        reason=reason,
+                        tasks=(subcommand,),
+                    )
             break
 
         if subcommand is None:

@@ -75,6 +75,7 @@ class Outcome:
     state: str
     code: int = 75
     reason: str = ""
+    journal_reason: str = ""
     transfer_sec: float = 0.0
     run_sec: float = 0.0
 
@@ -99,6 +100,7 @@ def _is_secret_env(name: str) -> bool:
 def forwarded(
     environ: Mapping[str, str],
     pass_env: Sequence[str],
+    tool: str | None = None,
 ) -> tuple[dict[str, str], list[str]]:
     explicit = frozenset(pass_env)
     values: dict[str, str] = {}
@@ -109,6 +111,8 @@ def forwarded(
             values[name] = value
             continue
         if name in _EXCLUDED_CACHE_VARS:
+            continue
+        if tool == "cargo" and name == "JAVA_HOME":
             continue
         if not _is_allowed_env(name):
             continue
@@ -203,6 +207,9 @@ class _TarFrameStream(io.RawIOBase):
                     if isinstance(msg, dict) and msg.get("type") == "end":
                         self._ended = True
                         return 0
+                    if isinstance(msg, dict) and msg.get("type") == "reports_error":
+                        self._error = str(msg.get("reason") or "remote report read failed")
+                        raise OSError(self._error)
                     self._error = f"unexpected helper message: {msg.get('type')!r}" if isinstance(msg, dict) else "unexpected helper message"
                     raise OSError(self._error)
                 continue
@@ -213,7 +220,7 @@ class _TarFrameStream(io.RawIOBase):
 
 
 def _write_bytes(stream: Any, data: bytes) -> None:
-    if not data:
+    if not data or stream is None:
         return
     buf = getattr(stream, "buffer", stream)
     try:
@@ -323,7 +330,7 @@ def run_on(
     except helper.NotStarted:
         local_tc = None
 
-    fwd_env, held_back = forwarded(os.environ, job.repo.pass_env)
+    fwd_env, held_back = forwarded(os.environ, job.repo.pass_env, tool=job.command.tool)
 
     unit = f"build-forge-{tree_slug}-{os.urandom(4).hex()}"
     service = _service_prefix(machine, unit)
@@ -438,20 +445,24 @@ def run_on(
             return Outcome(state="not started", reason=_stderr_detail("helper closed connection"))
 
         def _heartbeat_loop() -> None:
+            prep_start = time.monotonic()
             next_hb = (
-                time.monotonic() + timing.heartbeat if timing.heartbeat > 0 else float("inf")
+                prep_start + timing.heartbeat if timing.heartbeat > 0 else float("inf")
             )
-            next_notice = float("inf")
-            notice_armed = False
+            next_notice = (
+                prep_start + timing.notice if timing.notice > 0 else float("inf")
+            )
+            running_armed = False
             while True:
                 now = time.monotonic()
                 with hb_cond:
                     if hb_state["stop"]:
                         return
                     started_at = hb_state["started_at"]
-                    if started_at is not None and not notice_armed and timing.notice > 0:
-                        notice_armed = True
-                        next_notice = started_at + timing.notice
+                    if started_at is not None and not running_armed:
+                        running_armed = True
+                        if timing.notice > 0:
+                            next_notice = started_at + timing.notice
                     wake_at = min(next_hb, next_notice)
                     if wake_at == float("inf"):
                         hb_cond.wait()
@@ -469,12 +480,20 @@ def run_on(
                     else:
                         while next_hb <= now:
                             next_hb += timing.heartbeat
-                if notice_armed and now >= next_notice:
+                if now >= next_notice:
                     with hb_cond:
                         if hb_state["stop"]:
                             return
                         started_at = hb_state["started_at"]
-                    if started_at is not None:
+                        if started_at is not None and not running_armed:
+                            running_armed = True
+                            if timing.notice > 0:
+                                next_notice = started_at + timing.notice
+                            continue
+                    if started_at is None:
+                        minutes = round((now - prep_start) / 60)
+                        say(f'still preparing on "{machine.name}" ({minutes} min)')
+                    else:
                         minutes = round((now - started_at) / 60)
                         say(f'still running on "{machine.name}" ({minutes} min)')
                     while next_notice <= now:
@@ -483,7 +502,12 @@ def run_on(
         hb_thread = threading.Thread(target=_heartbeat_loop, daemon=True)
         hb_thread.start()
 
-        def _finish_refused(reason: str, *, t_sec: float = 0.0) -> Outcome:
+        def _finish_refused(
+            reason: str,
+            *,
+            journal_reason: str = "",
+            t_sec: float = 0.0,
+        ) -> Outcome:
             nonlocal clean_exit
             _stop_heartbeat()
             if hb_thread is not None:
@@ -502,6 +526,7 @@ def run_on(
             return Outcome(
                 state="not started",
                 reason=reason or "refused",
+                journal_reason=journal_reason,
                 transfer_sec=t_sec,
             )
 
@@ -526,7 +551,10 @@ def run_on(
                 continue
             mtype = msg.get("type")
             if mtype == "refused":
-                return _finish_refused(str(msg.get("reason") or "refused"))
+                return _finish_refused(
+                    str(msg.get("reason") or "refused"),
+                    journal_reason=str(msg.get("journal_reason") or ""),
+                )
             if mtype == "ready":
                 ready_msg = msg
                 break
@@ -609,10 +637,11 @@ def run_on(
             sys.stdout.flush()
         except OSError:
             pass
-        try:
-            sys.stderr.flush()
-        except OSError:
-            pass
+        if sys.stderr is not None:
+            try:
+                sys.stderr.flush()
+            except OSError:
+                pass
 
         needle = remote_tree_dir.encode("utf-8", errors="surrogateescape")
         replacement = str(job.worktree.root).encode("utf-8", errors="surrogateescape")
@@ -637,7 +666,7 @@ def run_on(
             if err_tail:
                 try:
                     _write_bytes(sys.stderr, err_tail)
-                except BrokenPipeError:
+                except OSError:
                     pass
 
         def _finish_on_end() -> Outcome:
@@ -725,7 +754,7 @@ def run_on(
                 if chunk:
                     try:
                         _write_bytes(sys.stderr, chunk)
-                    except BrokenPipeError:
+                    except OSError:
                         pass
                 continue
             if kind == b"T":
@@ -743,8 +772,14 @@ def run_on(
             if mtype == "refused" and not started:
                 return _finish_refused(
                     str(msg.get("reason") or "refused"),
+                    journal_reason=str(msg.get("journal_reason") or ""),
                     t_sec=transfer_sec,
                 )
+            if mtype == "rebuilt":
+                reason = str(msg.get("reason") or "")
+                if reason:
+                    say(f'rebuilt worktree on "{machine.name}": {reason}')
+                continue
             if mtype == "started":
                 if not started:
                     started = True
@@ -799,7 +834,13 @@ def run_on(
                         copied_out=copied,
                     )
                 except reports.ReportError as exc:
-                    say(f"reports were not delivered: {exc}")
+                    if copied:
+                        say(
+                            f"reports were not delivered: {exc}"
+                            f" (already copied: {', '.join(copied)})"
+                        )
+                    else:
+                        say(f"reports were not delivered: {exc}")
                     reports_handled = True
                     if tar_raw.ended:
                         return _finish_on_end()

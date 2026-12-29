@@ -63,7 +63,7 @@ def append(record: Mapping[str, object]) -> None:
             .isoformat(timespec="seconds")
             .replace("+00:00", "Z")
         )
-    line = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+    line = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8", errors="replace")
 
     state, path, backup, lock_path = _journal_paths()
     os.makedirs(state, mode=0o700, exist_ok=True)

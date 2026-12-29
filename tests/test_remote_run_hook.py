@@ -128,6 +128,10 @@ class ParseTests(unittest.TestCase):
                 "cargo test --workspace",
                 hook.SimpleCall(None, ("cargo", "test", "--workspace")),
             ),
+            (
+                "./gradlew build | tail -50",
+                hook.SimpleCall(None, ("./gradlew", "build")),
+            ),
         ]
         for command, expected in cases:
             with self.subTest(command=command):
@@ -203,6 +207,8 @@ class ParseTests(unittest.TestCase):
             "./gradlew build > | tail -10",
             "&& ./gradlew build",
             "./gradlew build |",
+            "yes | ./gradlew build",
+            "echo y | cargo test",
             "ls -la",
             "echo './gradlew build'",
             "git commit -m 'run ./gradlew build'",
@@ -345,6 +351,10 @@ class HookTests(unittest.TestCase):
         result = self.hook("../gradlew build")
         self.assertEqual((result.returncode, result.stderr), (0, ""))
 
+    def test_piped_stdin_build_passes_through(self) -> None:
+        result = self.hook("yes | ./gradlew build")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+
     def test_unexpected_internal_error_returns_one(self) -> None:
         payload = json.dumps(
             {"cwd": str(self.box.repo), "tool_input": {"command": "./gradlew build"}}
@@ -459,17 +469,31 @@ class AntigravityHookTests(unittest.TestCase):
         self.addCleanup(self.box.close)
         self.box.config()
 
-    def payload(self, command: str, *, tool: str = "run_command") -> str:
+    def payload(
+        self,
+        command: str,
+        *,
+        tool: str = "run_command",
+        cwd: Path | None = None,
+        arg_cwd: str | None = None,
+    ) -> str:
+        args: dict[str, object] = {
+            "CommandLine": command,
+            "WaitMsBeforeAsync": 5000,
+            "toolSummary": "Build",
+        }
+        if arg_cwd is not None:
+            args["Cwd"] = arg_cwd
         return json.dumps(
             {
                 "toolCall": {
                     "id": "toolu_01",
                     "name": tool,
-                    "args": {"CommandLine": command, "WaitMsBeforeAsync": 5000, "toolSummary": "Build"},
+                    "args": args,
                 },
                 "stepIdx": 19,
                 "hookEventName": "PreToolUse",
-                "cwd": str(self.box.repo),
+                "cwd": str(self.box.repo if cwd is None else cwd),
                 "workspacePaths": [str(self.box.repo)],
             }
         )
@@ -521,6 +545,32 @@ class AntigravityHookTests(unittest.TestCase):
         self.assertEqual(_registered(), "deny")
         self.box.config_path.unlink()
         self.assertEqual(_registered(), "allow")
+
+    def test_run_agy_respects_relative_and_absolute_cwd_arg(self) -> None:
+        (self.box.repo / "app").mkdir(exist_ok=True)
+        # Relative Cwd resolving into repo from parent directory
+        got_rel = self.decision(
+            self.payload("./gradlew build", cwd=self.box.here, arg_cwd=self.box.repo.name)
+        )
+        self.assertEqual(got_rel["decision"], "deny")
+
+        # Relative Cwd resolving to subdir inside repo
+        got_sub = self.decision(
+            self.payload("../gradlew build", cwd=self.box.repo, arg_cwd="app")
+        )
+        self.assertEqual(got_sub["decision"], "deny")
+
+        # Absolute Cwd pointing into repo overrides outside payload cwd
+        got_abs_in = self.decision(
+            self.payload("./gradlew build", cwd=self.box.here, arg_cwd=str(self.box.repo))
+        )
+        self.assertEqual(got_abs_in["decision"], "deny")
+
+        # Absolute Cwd pointing outside repo overrides repo payload cwd
+        got_abs_out = self.decision(
+            self.payload("./gradlew build", cwd=self.box.repo, arg_cwd=str(self.box.here))
+        )
+        self.assertEqual(got_abs_out, {"decision": "allow"})
 
 
 if __name__ == "__main__":

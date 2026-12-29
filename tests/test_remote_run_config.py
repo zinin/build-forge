@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import shutil
+import subprocess
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -210,6 +212,94 @@ class ConfigTests(unittest.TestCase):
         c3 = load(self.box.config_path)
         assert c3 is not None
         self.assertEqual(c3.machines, ())
+
+    def test_machine_env_uses_default_factory_and_imports_on_python_311(self) -> None:
+        env_field = next(f for f in dataclasses.fields(Machine) if f.name == "env")
+        self.assertIs(env_field.default, dataclasses.MISSING)
+        self.assertIsNot(env_field.default_factory, dataclasses.MISSING)
+        m = Machine(name="laptop", ssh="laptop.example", root="~/cache")
+        self.assertEqual(dict(m.env), {})
+
+        py311 = shutil.which("python3.11")
+        if py311 is not None:
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "PYTHONPATH": str(REPO_ROOT),
+            }
+            proc = subprocess.run(
+                [
+                    py311,
+                    "-c",
+                    "import remote_run.config as c; m = c.Machine('laptop', 'laptop.example', '~/cache'); assert dict(m.env) == {}",
+                ],
+                cwd=REPO_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_expanduser_overflow_and_deep_toml_raise_config_error(self) -> None:
+        bad_user_repo = self.box.write(
+            "bad-user-repo.toml",
+            '[[repo]]\npath = "~nonexistent_user_zzz/app"\n',
+        )
+        with self.assertRaisesRegex(ConfigError, "path"):
+            load(bad_user_repo)
+
+        with mock.patch.object(Path, "home", side_effect=RuntimeError("no home")):
+            lock_cfg = self.box.write("no-home-lock.toml", '[local]\nlock = "/tmp/slot.lock"\n')
+            with self.assertRaisesRegex(ConfigError, "lock"):
+                load(lock_cfg)
+
+        huge_int_cfg = self.box.write(
+            "huge-int.toml",
+            f"[local]\nmax_load = {'9' * 400}\n",
+        )
+        with self.assertRaisesRegex(ConfigError, "max_load.*finite"):
+            load(huge_int_cfg)
+
+        deep_toml = self.box.write(
+            "deep.toml",
+            "a = " + ("[" * 2000) + ("]" * 2000) + "\n",
+        )
+        with self.assertRaisesRegex(ConfigError, "invalid TOML"):
+            load(deep_toml)
+
+    def test_invalid_report_patterns_raise_config_error(self) -> None:
+        invalid_patterns = (
+            "/build/reports",
+            "../x",
+            ".git/config",
+            "a/.git/b",
+            "build\\reports",
+            "",
+            "   ",
+            "./",
+            ".",
+            "a//b",
+            "./../x",
+            "a/./b",
+        )
+        for pattern in invalid_patterns:
+            with self.subTest(pattern=pattern):
+                escaped = pattern.replace("\\", "\\\\")
+                cfg_file = self.box.write(
+                    "bad-reports.toml",
+                    f'[[repo]]\npath = "/x"\nreports = ["{escaped}"]\n',
+                )
+                with self.assertRaisesRegex(ConfigError, r"repo\[0\]\.reports: invalid report pattern"):
+                    load(cfg_file)
+
+        valid_cfg = self.box.write(
+            "good-reports.toml",
+            '[[repo]]\npath = "/x"\nreports = ["build/reports", "**/build/reports/", "./sub/out"]\n',
+        )
+        loaded = load(valid_cfg)
+        assert loaded is not None
+        self.assertEqual(loaded.repos[0].reports, ("build/reports", "**/build/reports/", "./sub/out"))
 
 
 if __name__ == "__main__":

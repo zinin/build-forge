@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 import shutil
+import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -22,7 +24,7 @@ from remote_run.helper import (
     remember,
     reserve,
 )
-from tests.remote_fakes import Sandbox
+from tests.remote_fakes import REPO_ROOT, Sandbox
 
 NOW = 1_800_000_000.0
 
@@ -832,6 +834,154 @@ class TreeTests(unittest.TestCase):
         locked.chmod(0)
         make_room(self.store("current"), 0, NOW)
         self.assertEqual(self.folders(), ["1d", "2d", "current"])
+
+    def test_store_bare_rejects_leaf_symlink_and_safe_delete_unlinks_it(self) -> None:
+        ext_bare = self.box.there / "external-bare.git"
+        ext_bare.mkdir()
+        self.box.git("init", "--bare", "-q", str(ext_bare), cwd=self.box.there)
+
+        st = self.store("t-sym")
+        Path(st.git_dir).mkdir(parents=True, exist_ok=True)
+        root_git = Path(st.bare_path(""))
+        root_git.symlink_to(ext_bare)
+
+        with self.assertRaises(ValueError):
+            st.bare("")
+
+        # Safe removal helpers still unlink a leaf symlink without touching its target
+        helper._safe_rmtree(str(root_git), within=st.root)
+        self.assertFalse(root_git.is_symlink())
+        self.assertTrue((ext_bare / "HEAD").is_file())
+
+    def test_bare_initialization_is_safe_under_concurrent_threads(self) -> None:
+        fresh_root = self.box.there / "concurrent-bare-root"
+        threads_n = 8
+        barrier = threading.Barrier(threads_n)
+        results: list[str] = []
+        errors: list[BaseException] = []
+        res_lock = threading.Lock()
+
+        def _worker(idx: int) -> None:
+            try:
+                st = Store(str(fresh_root), "concurrent-repo", f"tree-{idx}")
+                barrier.wait()
+                bare_dir = st.bare("")
+                with res_lock:
+                    results.append(bare_dir)
+            except BaseException as exc:
+                with res_lock:
+                    errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(threads_n)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=20.0)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), threads_n)
+        self.assertEqual(len(set(results)), 1)
+        bare_path = Path(results[0])
+        self.assertTrue((bare_path / "HEAD").is_file())
+        self.assertEqual(
+            self.box.git("config", "--get", "core.hooksPath", cwd=bare_path).strip(),
+            "/dev/null",
+        )
+        self.assertEqual(
+            self.box.git("config", "--get", "receive.autogc", cwd=bare_path).strip(),
+            "false",
+        )
+
+    def test_make_room_cleans_orphaned_snapshot_ref_without_trees_dir(self) -> None:
+        self._add_submodule_lib()
+        wt = worktree.find(self.box.repo)
+        assert wt is not None
+        snap = snapshot.take(wt, self.snap_store)
+
+        orphan_repo = "orphan-only-repo-12345678"
+        st_abandoned = self.store("abandoned", repo=orphan_repo)
+        for part in snap.parts:
+            bare = st_abandoned.bare(part.path)
+            snapshot.push(part, self.snap_store, bare, "abandoned", timeout=20)
+            snapshot.push(part, self.snap_store, bare, "recent-orphan", timeout=20)
+
+        # Ensure <repo>/trees/ does not exist at all
+        trees_dir = self.remote_root / orphan_repo / "trees"
+        self.assertFalse(trees_dir.exists())
+
+        # Give "recent-orphan" a recent lock mtime; "abandoned" has no lock file (mtime 0.0)
+        recent_lock = self.remote_root / "locks" / f"tree-{orphan_repo}-recent-orphan.lock"
+        recent_lock.parent.mkdir(parents=True, exist_ok=True)
+        recent_lock.touch()
+        os.utime(recent_lock, (NOW - 3600, NOW - 3600))
+
+        make_room(self.store("current"), 0, NOW)
+        self.assertEqual(self.snapshot_refs(repo=orphan_repo, part=""), ["recent-orphan"])
+        self.assertEqual(self.snapshot_refs(repo=orphan_repo, part="lib"), ["recent-orphan"])
+
+        # Under disk pressure, even recent-orphan is cleaned
+        with self.assertRaisesRegex(NotStarted, "disk"):
+            make_room(self.store("current"), 10**18, NOW)
+        self.assertEqual(self.snapshot_refs(repo=orphan_repo, part=""), [])
+        self.assertEqual(self.snapshot_refs(repo=orphan_repo, part="lib"), [])
+
+    def test_gc_and_delete_refs_ignore_git_oserror(self) -> None:
+        st = self.store("oserr")
+        bare = st.bare("")
+        with mock.patch.object(helper, "_git_proc", side_effect=FileNotFoundError("no git")):
+            touched = helper._delete_snapshot_refs(st.repo_dir, "oserr", st.root)
+            self.assertEqual(touched, set())
+            helper._gc_auto_bares({bare}, st.root)
+
+    def test_run_mode_unhandled_exception_exits_nonzero_and_prints_traceback(self) -> None:
+        script = (
+            "import json, struct, sys\n"
+            "from remote_run import helper\n"
+            "def _boom(*a, **kw):\n"
+            "    raise RuntimeError('kaboom-in-helper')\n"
+            "helper.reserve = _boom\n"
+            "helper._run_mode()\n"
+        )
+        env = self.box._base_env()
+        proc = subprocess.Popen(
+            [sys.executable, "-c", script],
+            cwd=REPO_ROOT,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+            ch = helper.Channel(proc.stdout, proc.stdin)
+            ch.send_json(
+                {
+                    "type": "run",
+                    "root": str(self.remote_root),
+                    "repo": self.repo_slug,
+                    "tree": "t-exc",
+                    "slots": 1,
+                    "unit": "u-exc",
+                    "stop_wait": 1.0,
+                    "min_free_bytes": 0,
+                    "fresh": False,
+                    "silence": 10.0,
+                    "max_minutes": 1.0,
+                    "part_paths": [""],
+                }
+            )
+            # Keep stdin open so reader_thread remains alive when _run_mode hits finally:
+            rc = proc.wait(timeout=10.0)
+            err = proc.stderr.read().decode("utf-8", errors="replace")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            for s in (proc.stdin, proc.stdout, proc.stderr):
+                if s is not None:
+                    s.close()
+        self.assertEqual(rc, 1)
+        self.assertIn("RuntimeError: kaboom-in-helper", err)
 
 
 if __name__ == "__main__":

@@ -231,6 +231,49 @@ class CommandClassificationTests(unittest.TestCase):
         cmd = Command(tool="maven", argv=("mvn", "test"), program="mvn")
         self.assertFalse(classify(cmd, self.repo, self.root, self.root).heavy)
 
+    def test_gradle_local_if_matches_all_property_spellings(self) -> None:
+        local_spellings = (
+            "build -PgoldenWrite=true",
+            "build -P goldenWrite=true",
+            "build -P=goldenWrite=true",
+            "build --project-prop=goldenWrite=true",
+            "build --project-prop goldenWrite=true",
+            "build -Dorg.gradle.project.goldenWrite=true",
+            "build -D org.gradle.project.goldenWrite=true",
+            "build -D=org.gradle.project.goldenWrite=true",
+            "build --system-prop=org.gradle.project.goldenWrite=true",
+            "build --system-prop org.gradle.project.goldenWrite=true",
+        )
+        for line in local_spellings:
+            with self.subTest(line=line):
+                v = self.verdict("gradle", line)
+                self.assertFalse(v.heavy)
+                self.assertIn("local_if", v.reason)
+
+        for heavy_line in (
+            "build -Dorg.gradle.other.goldenWrite=true",
+            "build --project-prop other=true",
+            "build --system-prop org.gradle.project.other=true",
+        ):
+            with self.subTest(heavy_line=heavy_line):
+                self.assertTrue(self.verdict("gradle", heavy_line).heavy)
+
+    def test_cargo_test_query_flags_after_separator_are_not_heavy(self) -> None:
+        for line in (
+            "test -- --list",
+            "test -- --help",
+            "test -- -h",
+            "test --workspace -- --nocapture --list",
+            "test -- --test-threads 1 --help",
+        ):
+            with self.subTest(line=line):
+                v = self.verdict("cargo", line)
+                self.assertFalse(v.heavy)
+                self.assertTrue(v.reason)
+
+        # --list passed as the value of --skip is not the query flag
+        self.assertTrue(self.verdict("cargo", "test -- --skip --list").heavy)
+
 
 if __name__ == "__main__":
     unittest.main()

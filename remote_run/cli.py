@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import math
 import os
 import signal
@@ -27,15 +28,41 @@ class _WaitCancelled(Exception):
 
 
 def _say(message: str) -> None:
+    if "\n" in message or "\r" in message:
+        message = "; ".join(line.strip() for line in message.splitlines() if line.strip())
     with _SAY_LOCK:
+        if sys.stderr is None:
+            return
         try:
             sys.stderr.write(f"remote-run: {message}\n")
             sys.stderr.flush()
         except OSError:
             # Nobody reads stderr any more. The run goes on, and Python's own flush at exit must not fail either
-            devnull = os.open(os.devnull, os.O_WRONLY)
-            os.dup2(devnull, sys.stderr.fileno())
-            os.close(devnull)
+            try:
+                target_fd = sys.stderr.fileno()
+            except (AttributeError, OSError, io.UnsupportedOperation):
+                return
+            try:
+                devnull = os.open(os.devnull, os.O_WRONLY)
+            except OSError:
+                return
+            try:
+                if devnull == target_fd:
+                    os.set_inheritable(target_fd, True)
+                else:
+                    os.dup2(devnull, target_fd)
+            except OSError:
+                if devnull != target_fd:
+                    try:
+                        os.close(devnull)
+                    except OSError:
+                        pass
+                return
+            if devnull != target_fd:
+                try:
+                    os.close(devnull)
+                except OSError:
+                    pass
 
 
 def _finish(code: int) -> int:
@@ -145,7 +172,7 @@ def _status(args: Sequence[str], *, timing: Timing) -> int:
     return 0
 
 
-def _acquire_shared_tree_lock(lock: FileLock) -> None:
+def _acquire_shared_tree_lock(lock: FileLock, timing: Timing = Timing()) -> None:
     cancelled: list[int | None] = [None]
     cleaning_up = False
     previous_handlers: dict[int, Any] = {}
@@ -156,6 +183,9 @@ def _acquire_shared_tree_lock(lock: FileLock) -> None:
         cancelled[0] = signum
         if not already and not cleaning_up:
             raise _WaitCancelled(signum)
+
+    wait_start = time.monotonic()
+    next_notice = wait_start + timing.notice if timing.notice > 0 else float("inf")
 
     try:
         if is_main:
@@ -171,6 +201,12 @@ def _acquire_shared_tree_lock(lock: FileLock) -> None:
                     break
             except OSError:
                 break
+            now = time.monotonic()
+            if now >= next_notice:
+                minutes = round((now - wait_start) / 60)
+                _say(f"still waiting for worktree lock ({minutes} min)")
+                while next_notice <= now:
+                    next_notice += timing.notice
     except _WaitCancelled:
         pass
     finally:
@@ -203,7 +239,7 @@ def _run_here(
 
     try:
         if tree_lock is not None:
-            _acquire_shared_tree_lock(tree_lock)
+            _acquire_shared_tree_lock(tree_lock, timing=timing)
         return here.run(command.argv, cwd, timing=timing, say=_say)
     except _WaitCancelled as exc:
         return 128 + exc.signum
@@ -276,7 +312,7 @@ def _record_journal(
     }
     try:
         journal.append(record)
-    except OSError as exc:
+    except Exception as exc:
         _say(f"could not write journal: {exc}")
 
 
@@ -308,7 +344,11 @@ def main(argv: Sequence[str] | None = None, *, timing: Timing = Timing()) -> int
         return _finish(130)
     except Exception as exc:
         _say(f"internal error: {type(exc).__name__}: {exc}")
-        traceback.print_exc()
+        if sys.stderr is not None:
+            try:
+                traceback.print_exc()
+            except OSError:
+                pass
         return _finish(75)  # there is no result; code 1 would read as a failed build
     finally:
         for sig, handler in previous.items():
@@ -418,7 +458,7 @@ def _run_main(args: list[str], *, timing: Timing) -> int:
             [target_machine],
             repo=repo_slug,
             tree=tree_slug,
-            java_home=os.environ.get("JAVA_HOME"),
+            java_home=os.environ.get("JAVA_HOME") if command.tool == "gradle" else None,
             timeout=timing.probe,
         )
         unfit = machine.unfit_reason(probe_res)
@@ -446,11 +486,13 @@ def _run_main(args: list[str], *, timing: Timing) -> int:
             )
             return _finish(0)
 
-        with tempfile.TemporaryDirectory(prefix="remote-run-snap-") as snap_dir:
-            snap_store = Path(snap_dir)
+        snap_tmp: tempfile.TemporaryDirectory[str] | None = None
+        try:
             try:
+                snap_tmp = tempfile.TemporaryDirectory(prefix="remote-run-snap-")
+                snap_store = Path(snap_tmp.name)
                 snap = snapshot.take(wt, snap_store)
-            except (snapshot.Unsupported, worktree.GitError) as exc:
+            except (snapshot.Unsupported, worktree.GitError, OSError) as exc:
                 refusal = f'"{target_machine.name}" did not start: {exc}'
                 _say(refusal)
                 if verdict.heavy:
@@ -497,6 +539,9 @@ def _run_main(args: list[str], *, timing: Timing) -> int:
                         code=code,
                     )
                 return _finish(code)
+        finally:
+            if snap_tmp is not None:
+                snap_tmp.cleanup()
 
         if outcome.state == "finished":
             if verdict.heavy:
@@ -516,12 +561,14 @@ def _run_main(args: list[str], *, timing: Timing) -> int:
             refusal = f'"{target_machine.name}" did not start: {outcome.reason}'
             _say(refusal)
             if verdict.heavy:
+                journal_reason = outcome.journal_reason or outcome.reason
+                journal_refusal = f'"{target_machine.name}" did not start: {journal_reason}'
                 _record_journal(
                     wt=wt,
                     tasks=verdict.tasks,
                     where=target_machine.name,
-                    reason=outcome.reason,
-                    skipped=[refusal],
+                    reason=journal_reason,
+                    skipped=[journal_refusal],
                     slot=slot_busy,
                     transfer_sec=outcome.transfer_sec,
                     run_sec=outcome.run_sec,
@@ -712,7 +759,7 @@ def _run_main(args: list[str], *, timing: Timing) -> int:
             cfg.machines,
             repo=repo_slug,
             tree=tree_slug,
-            java_home=os.environ.get("JAVA_HOME"),
+            java_home=os.environ.get("JAVA_HOME") if command.tool == "gradle" else None,
             timeout=timing.probe,
         )
         for probe_res in probes:
@@ -739,17 +786,21 @@ def _run_main(args: list[str], *, timing: Timing) -> int:
     # Step 4: Snapshot once when at least one candidate fits, then try candidates in config order
     total_transfer_sec = 0.0
     if candidates:
-        with tempfile.TemporaryDirectory(prefix="remote-run-snap-") as snap_dir:
-            snap_store = Path(snap_dir)
-            snap: snapshot.Snapshot | None = None
+        snap_tmp_auto: tempfile.TemporaryDirectory[str] | None = None
+        try:
+            snap_auto: snapshot.Snapshot | None = None
+            snap_store_auto: Path | None = None
             try:
-                snap = snapshot.take(wt, snap_store)
+                snap_tmp_auto = tempfile.TemporaryDirectory(prefix="remote-run-snap-")
+                snap_store_auto = Path(snap_tmp_auto.name)
+                snap_auto = snapshot.take(wt, snap_store_auto)
             except snapshot.Unsupported as exc:
                 fallback_reason = f"snapshot unsupported: {exc}"
-            except worktree.GitError as exc:
+            except (worktree.GitError, OSError) as exc:
                 fallback_reason = f"snapshot failed: {exc}"
 
-            if snap is not None:
+            if snap_auto is not None:
+                assert snap_store_auto is not None
                 for probe_res in candidates:
                     target = probe_res.machine
                     _say(
@@ -761,8 +812,8 @@ def _run_main(args: list[str], *, timing: Timing) -> int:
                         repo=repo,
                         command=command,
                         cwd=cwd,
-                        snapshot=snap,
-                        store=snap_store,
+                        snapshot=snap_auto,
+                        store=snap_store_auto,
                         fresh=fresh,
                     )
                     try:
@@ -816,8 +867,12 @@ def _run_main(args: list[str], *, timing: Timing) -> int:
                     total_transfer_sec += outcome.transfer_sec
                     refusal = f'"{target.name}" did not start: {outcome.reason}'
                     _say(refusal)
-                    skipped.append(refusal)
+                    journal_reason = outcome.journal_reason or outcome.reason
+                    skipped.append(f'"{target.name}" did not start: {journal_reason}')
                 fallback_reason = "no machine could start the run"
+        finally:
+            if snap_tmp_auto is not None:
+                snap_tmp_auto.cleanup()
 
     # Step 5: Automatic fallback here (try acquiring local slot in case it freed up meanwhile)
     code, slot_was_busy, run_sec = _run_here_with_optional_slot(

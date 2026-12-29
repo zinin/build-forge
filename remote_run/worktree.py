@@ -24,6 +24,14 @@ class GitError(Exception):
     pass
 
 
+def _collapse_stderr(raw: bytes) -> str:
+    return "; ".join(
+        line.strip()
+        for line in raw.decode("utf-8", errors="replace").splitlines()
+        if line.strip()
+    )
+
+
 @functools.lru_cache(maxsize=1)
 def _local_env_vars() -> frozenset[str]:
     clean_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
@@ -38,7 +46,7 @@ def _local_env_vars() -> frozenset[str]:
     except OSError as exc:
         raise GitError(str(exc)) from exc
     if proc.returncode != 0:
-        raise GitError(proc.stderr.decode("utf-8", errors="replace").strip())
+        raise GitError(_collapse_stderr(proc.stderr))
     return frozenset(
         line for line in proc.stdout.decode("utf-8", errors="replace").splitlines() if line
     )
@@ -71,7 +79,7 @@ def git(
     except OSError as exc:
         raise GitError(str(exc)) from exc
     if proc.returncode != 0:
-        raise GitError(proc.stderr.decode("utf-8", errors="replace").strip())
+        raise GitError(_collapse_stderr(proc.stderr))
     return proc.stdout
 
 

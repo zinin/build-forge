@@ -499,6 +499,8 @@ def parse(command: str) -> SimpleCall | None:
             continue
 
         if _is_build_program(prog):
+            if sep_before == "|":
+                return None
             if dir_unknown:
                 return None
             if any("$" in tok.value or "`" in tok.value for tok in cmd):
@@ -572,8 +574,21 @@ def run_agy(stdin: TextIO, stdout: TextIO) -> int:
     try:
         payload = json.loads(stdin.read())
         call = payload["toolCall"]
-        if call["name"] == "run_command" and _is_direct_heavy_build(call["args"]["CommandLine"], payload["cwd"]):
-            decision = {"decision": "deny", "reason": _HINT_AGY.strip()}
+        if call["name"] == "run_command":
+            args = call["args"]
+            base_cwd = payload.get("cwd")
+            arg_cwd = args.get("Cwd")
+            if isinstance(arg_cwd, str) and arg_cwd.strip():
+                if os.path.isabs(arg_cwd):
+                    effective_cwd: object = arg_cwd
+                elif isinstance(base_cwd, str) and base_cwd.strip():
+                    effective_cwd = str(Path(base_cwd) / arg_cwd)
+                else:
+                    effective_cwd = None
+            else:
+                effective_cwd = base_cwd
+            if _is_direct_heavy_build(args["CommandLine"], effective_cwd):
+                decision = {"decision": "deny", "reason": _HINT_AGY.strip()}
     except Exception:
         pass  # a failure of the hook stops nothing
     stdout.write(json.dumps(decision) + "\n")

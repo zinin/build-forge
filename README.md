@@ -244,7 +244,11 @@ intercepts direct heavy build calls and asks the agent to re-run them through `r
   feature is off (the hook passes everything through, and `remote-run` runs commands
   locally). Start from [skills/build/references/remote.example.toml](skills/build/references/remote.example.toml).
   **Only the user edits this file** — agents must never modify it, since it lists the
-  trusted machines and repositories.
+  trusted machines and repositories. Note that `systemd` user services on remote machines
+  do not read `~/.profile`, so tools installed under `~/.cargo/bin` need an explicit
+  absolute `PATH` in `[[machine]].env` (for example
+  `PATH = "/home/user/.cargo/bin:/usr/bin:/bin"`); `~` in `[[machine]].env` is expanded
+  only in `JAVA_HOME`.
 - **What is sent and where:** `remote-run` snapshots the current git worktree and its
   initialized submodules — tracked files, untracked non-ignored files, and any ignored
   files already in the index, excluding ignored files outside the index — without modifying
@@ -254,11 +258,16 @@ intercepts direct heavy build calls and asks the agent to re-run them through `r
   **never to `origin`** (neither for the repository nor for any submodule). Only configured
   report directories are copied back; built files (such as JARs or Cargo artifacts) stay on
   the remote machine and `remote-run` warns that local built files are the old ones.
-- **Inspecting machines and decisions:**
+- **Inspecting machines and overriding placement:**
   - `remote-run status` — shows local load and slot state, probes every configured machine,
     and lists recent runs.
   - `remote-run --explain -- <command>` — shows where the command would run and why without
     sending files or starting a build.
+  - `remote-run --on <name> -- <command>` — targets a specific configured machine (exits
+    `75` without falling back locally if it is unavailable).
+  - `remote-run --here -- <command>` — forces the build to run locally.
+  - `remote-run --fresh -- <command>` — wipes the remote worktree directory before laying
+    out the snapshot (combine with automatic placement or `--on <name>`).
 - **Removing everything from a remote machine:** all remote repositories, worktrees, and
   locks live inside that machine's `root` directory (stale worktrees are also pruned
   automatically after 7 days or when disk space drops below `min_free_disk_gib`). To remove

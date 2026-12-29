@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import io
 import os
 import shutil
 import signal
@@ -9,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from remote_run import commands, here, worktree
+from remote_run import cli, commands, here, worktree
 from remote_run.timing import Timing
 from tests.remote_fakes import REPO_ROOT, Sandbox
 
@@ -260,6 +261,23 @@ class WorktreeAndCommandsTests(unittest.TestCase):
         finally:
             setattr(signal, "SIGHUP", saved)
             importlib.reload(here)
+
+    def test_multiline_git_error_and_say_collapse_to_one_line(self) -> None:
+        fake = subprocess.CompletedProcess(
+            ["git", "status"],
+            returncode=128,
+            stdout=b"",
+            stderr=b"fatal: first line\n\n  hint: second line\r\n",
+        )
+        with mock.patch("remote_run.worktree.subprocess.run", return_value=fake):
+            with self.assertRaises(worktree.GitError) as ctx:
+                worktree.git(["status"], self.box.repo)
+        self.assertEqual(str(ctx.exception), "fatal: first line; hint: second line")
+
+        stderr_buf = io.StringIO()
+        with mock.patch("sys.stderr", stderr_buf):
+            cli._say("first line\n\nsecond line\n")
+        self.assertEqual(stderr_buf.getvalue(), "remote-run: first line; second line\n")
 
 
 if __name__ == "__main__":

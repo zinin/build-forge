@@ -4,6 +4,7 @@ import hashlib
 import os
 import shlex
 import stat
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -11,6 +12,12 @@ from typing import Sequence
 from remote_run.worktree import GitError, Worktree, find, git
 
 _MAX_UNTRACKED_BYTES = 256 * 1024 * 1024
+_REF_RACE_MARKERS = (
+    "reference already exists",
+    "cannot lock ref",
+    "failed to lock",
+)
+_PUSH_RETRY_BACKOFFS = (0.1, 0.25)
 
 _SNAPSHOT_IDENTITY = {
     "GIT_AUTHOR_NAME": "remote-run",
@@ -115,6 +122,13 @@ def _prepare_part(
     except GitError as exc:
         raise Unsupported(f"repository has no commits ({where})") from exc
 
+    shallow = git(
+        ["--no-optional-locks", "rev-parse", "--is-shallow-repository"],
+        part_worktree.root,
+    ).decode("ascii", errors="replace").strip()
+    if shallow == "true":
+        raise Unsupported(f"shallow repository ({where})")
+
     sparse = git(
         [
             "--no-optional-locks",
@@ -217,12 +231,17 @@ def _prepare_part(
     for rel_b in sorted(real_gitlinks):
         rel_str = os.fsdecode(rel_b)
         full_rel = _join_rel(part_path, rel_str)
+        cur = part_worktree.root
+        for comp in Path(rel_str).parts:
+            cur = cur / comp
+            if os.path.islink(cur):
+                raise Unsupported(f"submodule path {full_rel} traverses a symlink")
         sub_dir = part_worktree.root / rel_str
         if not os.path.lexists(sub_dir / ".git"):
             absent.append(full_rel)
             continue
         sub_wt = find(sub_dir)
-        if sub_wt is None or sub_wt.root != sub_dir.resolve():
+        if sub_wt is None or sub_wt.root != (part_worktree.root / rel_str):
             absent.append(full_rel)
             continue
         prepared_child = _prepare_part(sub_wt, full_rel, untracked)
@@ -281,7 +300,7 @@ def _build_part(prepared: _PreparedPart, store: Path) -> list[Part]:
         "-c", "commit.gpgsign=false",
     ]
 
-    git([*base_args, "read-tree", "HEAD"], prepared.worktree.root, env=part_env)
+    git([*base_args, "read-tree", "--empty"], prepared.worktree.root, env=part_env)
     git([*base_args, "add", "-A"], prepared.worktree.root, env=part_env)
 
     temp_index_raw = git(
@@ -312,14 +331,19 @@ def _build_part(prepared: _PreparedPart, store: Path) -> list[Part]:
             input=b"\x00".join(existing_real_files) + b"\x00",
         )
 
-    for child_rel, child_commit in child_commits:
+    child_commit_by_rel = dict(child_commits)
+    for rel_b in sorted(prepared.real_gitlinks):
+        rel_str = os.fsdecode(rel_b)
+        oid = child_commit_by_rel.get(rel_str, prepared.real_gitlinks[rel_b])
         git(
             [
                 *base_args,
                 "update-index",
                 "--add",
                 "--cacheinfo",
-                f"160000,{child_commit},{child_rel}",
+                "160000",
+                oid,
+                rel_str,
             ],
             prepared.worktree.root,
             env=part_env,
@@ -380,24 +404,41 @@ def push(
     if ssh:
         env["GIT_SSH_COMMAND"] = shlex.join(ssh)
 
-    git(
-        [
-            "--no-optional-locks",
-            "-c", "submodule.recurse=false",
-            "-c", "core.fsmonitor=false",
-            "-c", "push.gpgSign=false",
-            "push",
-            "-q",
-            "--force",
-            "--prune",
-            "--no-verify",
-            "--no-signed",
-            "--recurse-submodules=no",
-            url,
-            f"+{part.commit}:refs/snapshots/{tree}",
-            "+refs/tags/*:refs/tags/*",
-        ],
-        part.source,
-        env=env,
-        timeout=timeout,
-    )
+    push_args = [
+        "--no-optional-locks",
+        "-c", "submodule.recurse=false",
+        "-c", "core.fsmonitor=false",
+        "-c", "push.gpgSign=false",
+        "push",
+        "-q",
+        "--force",
+        "--prune",
+        "--no-verify",
+        "--no-signed",
+        "--recurse-submodules=no",
+        url,
+        f"+{part.commit}:refs/snapshots/{tree}",
+        "+refs/tags/*:refs/tags/*",
+    ]
+    deadline = time.monotonic() + max(0.0, timeout)
+    for attempt in range(len(_PUSH_RETRY_BACKOFFS) + 1):
+        call_timeout = timeout if attempt == 0 else max(0.0, deadline - time.monotonic())
+        try:
+            git(
+                push_args,
+                part.source,
+                env=env,
+                timeout=call_timeout,
+            )
+            return
+        except GitError as exc:
+            msg = str(exc).lower()
+            is_race = any(marker in msg for marker in _REF_RACE_MARKERS)
+            if attempt >= len(_PUSH_RETRY_BACKOFFS) or not is_race:
+                raise
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise
+            time.sleep(min(_PUSH_RETRY_BACKOFFS[attempt], left))
+            if deadline - time.monotonic() <= 0:
+                raise

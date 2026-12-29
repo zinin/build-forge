@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import stat
 import tarfile
 import time
@@ -217,6 +218,42 @@ def _ensure_parent_dirs(
     return cur
 
 
+def _cleanup_stale_worktree_dirs(
+    parent: Path,
+    leaf: str,
+    keep_names: set[str],
+    root: Path,
+) -> None:
+    try:
+        parent_st = os.lstat(parent)
+    except OSError:
+        return
+    if stat.S_ISLNK(parent_st.st_mode) or not stat.S_ISDIR(parent_st.st_mode):
+        return
+    pattern = re.compile(
+        rf"^\.{re.escape(leaf)}\.remote-run-\d+-[0-9a-f]{{8}}(-old)?\Z"
+    )
+    try:
+        entries = list(os.scandir(parent))
+    except OSError:
+        return
+    for entry in entries:
+        if entry.name in keep_names or not pattern.fullmatch(entry.name):
+            continue
+        try:
+            st = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            continue
+        candidate = Path(entry.path)
+        try:
+            _assert_strictly_inside(candidate, root)
+            _rmtree_force(candidate, within=root)
+        except (OSError, ReportError):
+            pass
+
+
 def _write_all(fd: int, data: bytes) -> None:
     view = memoryview(data)
     written = 0
@@ -261,6 +298,9 @@ def receive(
             backup_name = f".{leaf}.remote-run-{run_id}-old"
             if lock_held and _is_safe_worktree_target(root, comps, staging_name, backup_name):
                 parent = root.joinpath(*comps[:-1]) if len(comps) > 1 else root
+                _cleanup_stale_worktree_dirs(
+                    parent, leaf, {staging_name, backup_name}, root
+                )
                 safe_targets[rel] = (
                     comps,
                     parent / leaf,
@@ -455,9 +495,10 @@ def receive(
         except BaseException:
             _cleanup_unswapped()
             raise
+        finally:
+            if copied_out is not None:
+                copied_out.extend(rel for rel, _comps in validated if rel in swapped)
 
-        if copied_out is not None:
-            copied_out.extend(rel for rel, _comps in validated if rel in swapped)
         return [rel for rel, _comps in validated if rel in unsafe_targets and rel in populated]
     finally:
         if lock_held:

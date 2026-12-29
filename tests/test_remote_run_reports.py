@@ -931,6 +931,184 @@ class ReportsTests(unittest.TestCase):
         ]
         self.assertEqual(leftovers, [])
 
+    def test_unreadable_remote_report_file_aborts_delivery_and_preserves_old(self) -> None:
+        self.box.config(repo={"reports": ["**/build/reports"]})
+        self.box.write("build/reports/tests/index.html", "old-keep")
+        old_local = self.local_reports()
+
+        # Custom gradlew that writes a report plus a chmod 000 file inside build/reports
+        custom_gradlew = self.box.repo / "gradlew"
+        custom_gradlew.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "root = Path(__file__).resolve().parent\n"
+            "rdir = root / 'build' / 'reports' / 'tests'\n"
+            "rdir.mkdir(parents=True, exist_ok=True)\n"
+            "(rdir / 'index.html').write_text('new-partial', encoding='utf-8')\n"
+            "secret = rdir / 'unreadable.html'\n"
+            "secret.write_text('cant-read', encoding='utf-8')\n"
+            "os.chmod(secret, 0)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        custom_gradlew.chmod(0o755)
+
+        def _restore_perms() -> None:
+            for dirpath, _dirnames, filenames in os.walk(self.box.there, followlinks=False):
+                for fname in filenames:
+                    p = Path(dirpath) / fname
+                    try:
+                        if not p.is_symlink():
+                            os.chmod(p, 0o644)
+                    except OSError:
+                        pass
+
+        self.addCleanup(_restore_perms)
+
+        r = self.on()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("reports were not delivered:", r.stderr)
+        self.assertIn("remote-run: built files here are the old ones", r.stderr)
+        self.assertEqual(r.stderr.splitlines()[-1], "remote-run: exit 0")
+        self.assertEqual(self.local_reports(), old_local)
+
+    def test_stale_staging_and_backup_dirs_cleaned_when_lock_held(self) -> None:
+        wt = worktree.find(self.box.repo)
+        assert wt is not None
+        build_dir = self.box.repo / "build"
+        build_dir.mkdir(parents=True, exist_ok=True)
+
+        stale_stage = build_dir / ".reports.remote-run-12345-deadbeef"
+        stale_backup = build_dir / ".reports.remote-run-12345-deadbeef-old"
+        unrelated = build_dir / ".reports.keep-me"
+        outside = self.box.here / "outside-stale-target"
+        outside.mkdir(parents=True, exist_ok=True)
+        (outside / "sentinel.txt").write_text("safe", encoding="utf-8")
+        stale_symlink = build_dir / ".reports.remote-run-99999-abcdef01"
+
+        for d in (stale_stage, stale_backup, unrelated):
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "f.txt").write_text("x", encoding="utf-8")
+        (stale_stage / "f.txt").chmod(0o444)
+        stale_symlink.symlink_to(outside)
+
+        lock = FileLock(str(self.box.here / "trees" / "stale-clean.lock"))
+        aside = self.box.here / "aside" / "stale-run"
+        raw = _make_tar([
+            ("build/reports", "dir", b""),
+            ("build/reports/ok.html", "file", b"fresh"),
+        ])
+        left = reports.receive(io.BytesIO(raw), ["build/reports"], wt, lock, aside)
+        self.assertEqual(left, [])
+        self.assertFalse(stale_stage.exists())
+        self.assertFalse(stale_backup.exists())
+        self.assertTrue(unrelated.is_dir())
+        self.assertTrue(stale_symlink.is_symlink())
+        self.assertEqual((outside / "sentinel.txt").read_text(encoding="utf-8"), "safe")
+        self.assertEqual((self.box.repo / "build/reports/ok.html").read_text(encoding="utf-8"), "fresh")
+
+    def test_partial_swap_failure_populates_copied_out_and_prints_already_copied(self) -> None:
+        wt = worktree.find(self.box.repo)
+        assert wt is not None
+        self.box.write("build/reports/old.html", "old-1")
+        self.box.write("build/test-results/old.xml", "old-2")
+        lock = FileLock(str(self.box.here / "trees" / "partial-swap.lock"))
+        aside = self.box.here / "aside" / "partial-swap"
+        raw = _make_tar([
+            ("build/reports", "dir", b""),
+            ("build/reports/new.html", "file", b"new-1"),
+            ("build/test-results", "dir", b""),
+            ("build/test-results/new.xml", "file", b"new-2"),
+        ])
+
+        real_rename = os.rename
+        rename_calls = 0
+
+        def _fail_second_target(src: object, dst: object) -> None:
+            nonlocal rename_calls
+            rename_calls += 1
+            # Target 1 (build/reports) uses renames 1 (to backup) and 2 (stage to target).
+            # Target 2 (build/test-results) fails on rename 4 (stage to target).
+            if rename_calls == 4:
+                raise OSError("disk full on second swap")
+            real_rename(src, dst)
+
+        copied: list[str] = []
+        with mock.patch("remote_run.reports.os.rename", side_effect=_fail_second_target):
+            with self.assertRaises(reports.ReportError):
+                reports.receive(
+                    io.BytesIO(raw),
+                    ["build/reports", "build/test-results"],
+                    wt,
+                    lock,
+                    aside,
+                    copied_out=copied,
+                )
+
+        self.assertEqual(copied, ["build/reports"])
+        self.assertEqual((self.box.repo / "build/reports/new.html").read_text(encoding="utf-8"), "new-1")
+        self.assertEqual((self.box.repo / "build/test-results/old.xml").read_text(encoding="utf-8"), "old-2")
+
+        # Verify session.run_on prints "(already copied: build/reports)" on partial swap failure
+        self.box.write("build/reports/old.html", "old-1b")
+        cfg = config.load()
+        assert cfg is not None
+        repo = cfg.repo_for(wt)
+        assert repo is not None
+        cmd = commands.resolve(["./gradlew", "build"], self.box.repo, wt.root)
+
+        rename_calls = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = snapshot.take(wt, Path(tmp))
+            job = session.Job(wt, repo, cmd, self.box.repo, snap, Path(tmp), False)
+
+            out_buf = io.BytesIO()
+            writer = helper.Channel(io.BytesIO(), out_buf)
+            writer.send_json({"type": "ready", "tree_dir": "/remote/tree", "bares": {"": "/r/root.git"}})
+            writer.send_json({"type": "started"})
+            writer.send_json({"type": "exit", "code": 0})
+            writer.send_json({"type": "reports", "dirs": ["build/reports", "build/test-results"]})
+            writer.send(b"T", raw)
+            writer.send_json({"type": "end"})
+            out_buf.seek(0)
+
+            class _FakeProc:
+                def __init__(self) -> None:
+                    self.stdin = io.BytesIO()
+                    self.stdout = out_buf
+                    self.stderr = io.BytesIO()
+                    self.returncode: int | None = 0
+
+                def poll(self) -> int | None:
+                    return self.returncode
+
+                def terminate(self) -> None:
+                    pass
+
+                def kill(self) -> None:
+                    pass
+
+                def wait(self, timeout: float | None = None) -> int:
+                    return 0
+
+            said: list[str] = []
+            with (
+                mock.patch.object(machine, "open_helper", return_value=_FakeProc()),
+                mock.patch.object(snapshot, "push"),
+                mock.patch("remote_run.reports.os.rename", side_effect=_fail_second_target),
+            ):
+                outcome = session.run_on(cfg.machines[0], job, FAST, said.append)
+
+            self.assertEqual((outcome.state, outcome.code), ("finished", 0))
+            self.assertTrue(
+                any(
+                    "reports were not delivered:" in msg and "(already copied: build/reports)" in msg
+                    for msg in said
+                ),
+                f"expected partial delivery notice in {said!r}",
+            )
+
     def test_helper_keeps_python_39_syntax_and_no_remote_run_imports(self) -> None:
         source = (REPO_ROOT / "remote_run" / "helper.py").read_text(encoding="utf-8")
         tree = ast.parse(source, filename="remote_run/helper.py", feature_version=(3, 9))

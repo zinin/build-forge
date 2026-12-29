@@ -1,10 +1,18 @@
 from __future__ import annotations
 
+import io
+import json
+import os
+import shlex
 import signal
 import subprocess
+import sys
+import time
 import unittest
 from dataclasses import replace
+from unittest import mock
 
+from remote_run import cli
 from tests.remote_fakes import FAST, Sandbox, user_systemd_works
 
 
@@ -133,6 +141,87 @@ class StopTests(unittest.TestCase):
         self.assertEqual(r.returncode, 75)
         self.assertIn("max_minutes", r.stderr)
         self.assertLess(r.stdout.count("tick"), 9)  # five ticks a second; one second is left, not three
+
+    def test_before_with_background_child_holding_stdout_does_not_hang(self) -> None:
+        self.box.config(
+            repo={
+                "before": [
+                    "python3",
+                    "-c",
+                    (
+                        "import subprocess, sys; "
+                        f"subprocess.Popen([sys.executable, {str(self.box._sleeper_path)!r}, '60'], "
+                        "stdin=subprocess.DEVNULL)"
+                    ),
+                ]
+            }
+        )
+        t0 = time.monotonic()
+        r = self.on()
+        elapsed = time.monotonic() - t0
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertLess(elapsed, 8.0)
+        self.box.wait_for(lambda: not self.box.sleepers())
+
+    def test_closed_fd2_before_launch_does_not_fail(self) -> None:
+        # 1. Running remote-run with fd 2 closed from the shell (2>&-, where sys.stderr is None)
+        for argv, expected_out in (
+            (["--on", "laptop", "--", "./gradlew", "build"], "args: build"),
+            (["--here", "--", "cargo", "test"], "args: test"),
+        ):
+            with self.subTest(shell_closed_fd2=argv):
+                payload = json.dumps({"argv": argv, "timing": FAST.__dict__})
+                cmd_str = f"exec {shlex.quote(sys.executable)} {shlex.quote(str(self.box._runner_path))} {shlex.quote(payload)} 2>&-"
+                r = subprocess.run(
+                    ["/bin/sh", "-c", cmd_str],
+                    cwd=self.box.repo,
+                    env=self.box._base_env(),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertEqual(r.returncode, 0, r.stdout)
+                self.assertIn(expected_out, r.stdout)
+
+        # 2. Closing fd 2 after Python initializes sys.stderr exercises _say()'s devnull == target_fd path
+        script = (
+            "import os, sys\n"
+            "from remote_run import cli\n"
+            "from remote_run.timing import Timing\n"
+            "os.close(2)\n"
+            "cli._say('first')\n"
+            "assert os.get_inheritable(2), 'fd 2 must be inheritable'\n"
+            "cli._say('second')\n"
+            f"rc = cli.main(['--here', '--', './gradlew', 'build'], timing=Timing(**{FAST.__dict__!r}))\n"
+            "sys.exit(rc)\n"
+        )
+        r_close2 = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=self.box.repo,
+            env=self.box._base_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(r_close2.returncode, 0, r_close2.stdout + r_close2.stderr)
+        self.assertIn("args: build", r_close2.stdout)
+
+        # 3. Non-fd stderr raising OSError does not raise UnsupportedOperation or leak fds
+        class _BrokenStringIO(io.StringIO):
+            def write(self, _s: str) -> int:
+                raise OSError("broken")
+
+        open_fds_before = len(os.listdir("/proc/self/fd"))
+        with mock.patch("sys.stderr", _BrokenStringIO()):
+            cli._say("hello")
+        open_fds_after = len(os.listdir("/proc/self/fd"))
+        self.assertEqual(open_fds_after, open_fds_before)
 
 
 if __name__ == "__main__":

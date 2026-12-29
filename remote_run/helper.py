@@ -22,6 +22,7 @@ import sys
 import tarfile
 import threading
 import time
+import traceback
 from typing import Any, BinaryIO, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
 
 
@@ -253,7 +254,7 @@ def is_locked(path: str) -> bool:
         return False
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except OSError as exc:
             if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
                 return True
@@ -445,10 +446,16 @@ def probe(request: dict) -> dict:
 
 
 class NotStarted(Exception):
-    pass
+    def __init__(self, message: str, *, journal_reason: str = "") -> None:
+        super().__init__(message)
+        self.journal_reason: str = journal_reason
 
 
 class _LayoutError(Exception):
+    pass
+
+
+class _ReportStreamError(Exception):
     pass
 
 
@@ -484,12 +491,14 @@ def _check_within(child: str, parent: str, *, strict: bool) -> None:
         raise ValueError(f"path {child!r} is not inside {parent!r}")
 
 
-def _assert_strictly_inside(path: str, base: str) -> None:
+def _assert_strictly_inside(path: str, base: str, *, allow_leaf_symlink: bool = False) -> None:
     abs_base = os.path.abspath(base)
     abs_path = os.path.abspath(path)
     _check_within(abs_path, abs_base, strict=True)
     real_base = os.path.realpath(abs_base)
     if os.path.islink(abs_path):
+        if not allow_leaf_symlink:
+            raise ValueError(f"path {abs_path!r} is a symlink")
         _check_within(os.path.realpath(os.path.dirname(abs_path)), real_base, strict=False)
     else:
         _check_within(os.path.realpath(abs_path), real_base, strict=True)
@@ -530,7 +539,7 @@ def rmtree_writable(path: str, within: str) -> None:
 
 
 def _safe_rmtree(path: str, *, within: str) -> None:
-    _assert_strictly_inside(path, within)
+    _assert_strictly_inside(path, within, allow_leaf_symlink=True)
     if not os.path.lexists(path):
         return
     if os.path.islink(path) or not os.path.isdir(path):
@@ -540,7 +549,7 @@ def _safe_rmtree(path: str, *, within: str) -> None:
 
 
 def _safe_unlink(path: str, *, within: str) -> None:
-    _assert_strictly_inside(path, within)
+    _assert_strictly_inside(path, within, allow_leaf_symlink=True)
     try:
         os.unlink(path)
     except FileNotFoundError:
@@ -718,19 +727,26 @@ class Store:
     def bare(self, part: str, *, env: Optional[Mapping[str, str]] = None) -> str:
         path = self.bare_path(part)
         _assert_strictly_inside(path, self.root)
-        if not (os.path.isfile(os.path.join(path, "HEAD")) and os.path.isdir(os.path.join(path, "objects"))):
-            os.makedirs(path, mode=0o700, exist_ok=True)
-            try:
-                _run_git(
-                    ["-c", "core.hooksPath=" + os.devnull, "-c", "init.templateDir=", "init", "--bare", "-q", path],
-                    label="init --bare",
-                    env=env,
-                )
-                _run_git(["--git-dir=" + path, "config", "core.hooksPath", os.devnull], label="config", env=env)
-                _run_git(["--git-dir=" + path, "config", "receive.autogc", "false"], label="config", env=env)
-            except _LayoutError as exc:
-                raise NotStarted(str(exc)) from exc
-        return path
+        lock = FileLock(os.path.join(self.locks_dir, f"bare-{self.repo}.lock"))
+        if not lock.acquire(wait=30.0):
+            raise NotStarted(f"timed out waiting for bare repository lock for {self.repo}")
+        try:
+            _assert_strictly_inside(path, self.root)
+            if not (os.path.isfile(os.path.join(path, "HEAD")) and os.path.isdir(os.path.join(path, "objects"))):
+                os.makedirs(path, mode=0o700, exist_ok=True)
+                try:
+                    _run_git(
+                        ["-c", "core.hooksPath=" + os.devnull, "-c", "init.templateDir=", "init", "--bare", "-q", path],
+                        label="init --bare",
+                        env=env,
+                    )
+                    _run_git(["--git-dir=" + path, "config", "core.hooksPath", os.devnull], label="config", env=env)
+                    _run_git(["--git-dir=" + path, "config", "receive.autogc", "false"], label="config", env=env)
+                except _LayoutError as exc:
+                    raise NotStarted(str(exc)) from exc
+            return path
+        finally:
+            lock.release()
 
 
 def _unit_is_active(
@@ -849,9 +865,12 @@ def _delete_snapshot_refs(
     ref = f"refs/snapshots/{tree_name}"
     for bare_dir in _iter_bare_repos(git_root):
         _assert_strictly_inside(bare_dir, within)
-        if _git_proc(["--git-dir=" + bare_dir, "show-ref", "--verify", "-q", ref], env=env).returncode == 0:
-            if _git_proc(["--git-dir=" + bare_dir, "update-ref", "-d", ref], env=env).returncode == 0:
-                touched.add(bare_dir)
+        try:
+            if _git_proc(["--git-dir=" + bare_dir, "show-ref", "--verify", "-q", ref], env=env).returncode == 0:
+                if _git_proc(["--git-dir=" + bare_dir, "update-ref", "-d", ref], env=env).returncode == 0:
+                    touched.add(bare_dir)
+        except OSError:
+            continue
     return touched
 
 
@@ -869,7 +888,10 @@ def _gc_auto_bares(
         if os.path.isdir(bare_dir):
             # In the foreground: systemd stops everything the service leaves behind, a background gc too
             foreground = ["-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false"]
-            _git_proc([*foreground, "--git-dir=" + bare_dir, "gc", "--auto", "-q"], env=env)
+            try:
+                _git_proc([*foreground, "--git-dir=" + bare_dir, "gc", "--auto", "-q"], env=env)
+            except OSError:
+                continue
 
 
 def _read_tree_used(meta_path: str) -> float:
@@ -933,55 +955,92 @@ def make_room(
                 continue
             repo_dir = os.path.join(store.root, repo_name)
             trees_dir = os.path.join(repo_dir, "trees")
-            if os.path.islink(repo_dir) or os.path.islink(trees_dir) or not os.path.isdir(trees_dir):
-                continue
-            try:
-                entries = sorted(os.listdir(trees_dir))
-            except OSError:
+            if os.path.islink(repo_dir) or not os.path.isdir(repo_dir) or os.path.islink(trees_dir):
                 continue
             seen_trees: Set[str] = set()
-            for fname in entries:
-                if not fname.endswith(".json"):
-                    continue
-                tree_name = fname[:-5]
-                if not tree_name or tree_name in (".", "..") or (repo_name == store.repo and tree_name == store.tree):
-                    continue
-                meta_path = os.path.join(trees_dir, fname)
-                if os.path.islink(meta_path) or not os.path.isfile(meta_path):
-                    continue
-                seen_trees.add(tree_name)
-                candidates.append((
-                    _read_tree_used(meta_path),
-                    repo_name,
-                    tree_name,
-                    os.path.join(trees_dir, tree_name),
-                    meta_path,
-                    os.path.join(store.locks_dir, f"tree-{repo_name}-{tree_name}.lock"),
-                ))
-            for entry_name in entries:
-                if (
-                    entry_name in seen_trees
-                    or entry_name.startswith(".")
-                    or entry_name in (".", "..")
-                    or entry_name.endswith(".json")
-                    or (repo_name == store.repo and entry_name == store.tree)
-                ):
-                    continue
-                tree_dir = os.path.join(trees_dir, entry_name)
-                if os.path.islink(tree_dir) or not os.path.isdir(tree_dir):
-                    continue
+            if os.path.isdir(trees_dir):
                 try:
-                    used = float(os.lstat(tree_dir).st_mtime)
+                    entries = sorted(os.listdir(trees_dir))
                 except OSError:
-                    used = 0.0
-                candidates.append((
-                    used,
-                    repo_name,
-                    entry_name,
-                    tree_dir,
-                    os.path.join(trees_dir, f"{entry_name}.json"),
-                    os.path.join(store.locks_dir, f"tree-{repo_name}-{entry_name}.lock"),
-                ))
+                    entries = []
+                for fname in entries:
+                    if not fname.endswith(".json"):
+                        continue
+                    tree_name = fname[:-5]
+                    if not tree_name or tree_name in (".", "..") or (repo_name == store.repo and tree_name == store.tree):
+                        continue
+                    meta_path = os.path.join(trees_dir, fname)
+                    if os.path.islink(meta_path) or not os.path.isfile(meta_path):
+                        continue
+                    seen_trees.add(tree_name)
+                    candidates.append((
+                        _read_tree_used(meta_path),
+                        repo_name,
+                        tree_name,
+                        os.path.join(trees_dir, tree_name),
+                        meta_path,
+                        os.path.join(store.locks_dir, f"tree-{repo_name}-{tree_name}.lock"),
+                    ))
+                for entry_name in entries:
+                    if (
+                        entry_name in seen_trees
+                        or entry_name.startswith(".")
+                        or entry_name in (".", "..")
+                        or entry_name.endswith(".json")
+                        or (repo_name == store.repo and entry_name == store.tree)
+                    ):
+                        continue
+                    tree_dir = os.path.join(trees_dir, entry_name)
+                    if os.path.islink(tree_dir) or not os.path.isdir(tree_dir):
+                        continue
+                    try:
+                        used = float(os.lstat(tree_dir).st_mtime)
+                    except OSError:
+                        used = 0.0
+                    seen_trees.add(entry_name)
+                    candidates.append((
+                        used,
+                        repo_name,
+                        entry_name,
+                        tree_dir,
+                        os.path.join(trees_dir, f"{entry_name}.json"),
+                        os.path.join(store.locks_dir, f"tree-{repo_name}-{entry_name}.lock"),
+                    ))
+            for bare_dir in _iter_bare_repos(os.path.join(repo_dir, "git")):
+                try:
+                    _assert_strictly_inside(bare_dir, store.root)
+                    proc = _git_proc(
+                        ["--git-dir=" + bare_dir, "for-each-ref", "--format=%(refname:strip=2)", "refs/snapshots"],
+                        env=env,
+                    )
+                except (OSError, ValueError):
+                    continue
+                if proc.returncode != 0:
+                    continue
+                for line in proc.stdout.decode("utf-8", errors="replace").splitlines():
+                    tree_name = line.strip()
+                    if not tree_name or tree_name in seen_trees:
+                        continue
+                    try:
+                        _validate_slug(tree_name, "tree")
+                    except ValueError:
+                        continue
+                    if repo_name == store.repo and tree_name == store.tree:
+                        continue
+                    seen_trees.add(tree_name)
+                    lock_path = os.path.join(store.locks_dir, f"tree-{repo_name}-{tree_name}.lock")
+                    try:
+                        used = float(os.lstat(lock_path).st_mtime)
+                    except OSError:
+                        used = 0.0
+                    candidates.append((
+                        used,
+                        repo_name,
+                        tree_name,
+                        os.path.join(trees_dir, tree_name),
+                        os.path.join(trees_dir, f"{tree_name}.json"),
+                        lock_path,
+                    ))
 
     candidates.sort(key=lambda item: (item[0], item[1], item[2]))
 
@@ -1536,7 +1595,9 @@ def _stream_reports(channel: Channel, tree_dir: str, report_dirs: Sequence[str])
             abs_dir = os.path.join(tree_dir, *rel_dir.split("/"))
             try:
                 root_st = os.lstat(abs_dir)
-            except OSError:
+            except OSError as exc:
+                raise _ReportStreamError(f"cannot stat report directory {rel_dir}: {exc}") from exc
+            if stat.S_ISLNK(root_st.st_mode):
                 continue
             if not stat.S_ISDIR(root_st.st_mode):
                 continue
@@ -1552,15 +1613,17 @@ def _stream_reports(channel: Channel, tree_dir: str, report_dirs: Sequence[str])
                 cur_abs, cur_rel = stack.pop()
                 try:
                     entries = sorted(os.listdir(cur_abs))
-                except OSError:
-                    continue
+                except OSError as exc:
+                    raise _ReportStreamError(f"cannot list report directory {cur_rel}: {exc}") from exc
                 subdirs: List[Tuple[str, str]] = []
                 for name in entries:
                     entry_path = os.path.join(cur_abs, name)
                     arcname = f"{cur_rel}/{name}"
                     try:
                         st = os.lstat(entry_path)
-                    except OSError:
+                    except OSError as exc:
+                        raise _ReportStreamError(f"cannot stat report entry {arcname}: {exc}") from exc
+                    if stat.S_ISLNK(st.st_mode):
                         continue
                     if stat.S_ISDIR(st.st_mode):
                         dinfo = tarfile.TarInfo(name=arcname)
@@ -1572,27 +1635,32 @@ def _stream_reports(channel: Channel, tree_dir: str, report_dirs: Sequence[str])
                     elif stat.S_ISREG(st.st_mode):
                         try:
                             fd = os.open(entry_path, open_flags)
-                        except OSError:
-                            continue
+                        except OSError as exc:
+                            if exc.errno == errno.ELOOP:
+                                continue
+                            raise _ReportStreamError(f"cannot open report file {arcname}: {exc}") from exc
                         try:
                             fst = os.fstat(fd)
                             if not stat.S_ISREG(fst.st_mode):
                                 os.close(fd)
                                 continue
                             fh = os.fdopen(fd, "rb")
-                        except OSError:
+                        except OSError as exc:
                             try:
                                 os.close(fd)
                             except OSError:
                                 pass
-                            continue
+                            raise _ReportStreamError(f"cannot read report file {arcname}: {exc}") from exc
                         with fh:
                             finfo = tarfile.TarInfo(name=arcname)
                             finfo.type = tarfile.REGTYPE
                             finfo.size = fst.st_size
                             finfo.mode = stat.S_IMODE(fst.st_mode)
                             finfo.mtime = int(fst.st_mtime)
-                            tar.addfile(finfo, fh)
+                            try:
+                                tar.addfile(finfo, fh)
+                            except OSError as exc:
+                                raise _ReportStreamError(f"cannot read report file {arcname}: {exc}") from exc
                 for sub in reversed(subdirs):
                     stack.append(sub)
     writer.flush()
@@ -1678,10 +1746,13 @@ def _run_mode() -> None:
     t_out: Optional[threading.Thread] = None
     t_err: Optional[threading.Thread] = None
 
-    def _refuse(reason: str) -> None:
+    def _refuse(reason: str, *, journal_reason: str = "") -> None:
         _stop_watching()
+        payload: Dict[str, Any] = {"type": "refused", "reason": reason}
+        if journal_reason:
+            payload["journal_reason"] = journal_reason
         try:
-            channel.send_json({"type": "refused", "reason": reason})
+            channel.send_json(payload)
         except OSError:
             pass
 
@@ -1751,7 +1822,7 @@ def _run_mode() -> None:
             if isinstance(raw_mach, dict):
                 for key, val in raw_mach.items():
                     setup_env[str(key)] = str(val)
-            lay_out(
+            rebuilt_reason = lay_out(
                 store,
                 go_msg.get("parts") or (),
                 go_msg.get("absent") or (),
@@ -1759,6 +1830,8 @@ def _run_mode() -> None:
                 env=setup_env,
             )
             laid_out = True
+            if rebuilt_reason:
+                channel.send_json({"type": "rebuilt", "reason": rebuilt_reason})
 
             build_env: Dict[str, str] = {}
             for key in _REMOTE_ENV_BASELINE:
@@ -1781,6 +1854,7 @@ def _run_mode() -> None:
             remote_cwd = _resolve_layout_dir(store, cwd_comps, allow_leaf_symlink=False)
             if not os.path.isdir(remote_cwd):
                 raise NotStarted(f"working directory does not exist: {cwd_rel or '.'}")
+            remote_cwd = os.path.realpath(remote_cwd)
 
             tool = str(go_msg.get("tool", ""))
             raw_argv = go_msg.get("argv") or ()
@@ -1791,7 +1865,9 @@ def _run_mode() -> None:
             program = str(go_msg.get("program", ""))
             if program not in ("gradle", "cargo"):
                 prog_comps = _validate_relpath(program, allow_empty=False)
-                remote_prog = _resolve_layout_dir(store, prog_comps, allow_leaf_symlink=False)
+                remote_prog = os.path.realpath(
+                    _resolve_layout_dir(store, prog_comps, allow_leaf_symlink=False)
+                )
                 remote_argv[0] = remote_prog
 
             if tool == "gradle" and "--no-daemon" not in remote_argv[1:]:
@@ -1804,28 +1880,86 @@ def _run_mode() -> None:
 
             before = [str(item) for item in (go_msg.get("before") or ())]
             if before:
+                before_cwd = os.path.realpath(store.tree_dir)
                 try:
-                    bproc = subprocess.run(
+                    bproc = subprocess.Popen(
                         before,
-                        cwd=store.tree_dir,
+                        cwd=before_cwd,
                         env=build_env,
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
-                        timeout=max(0.01, deadline - time.monotonic()),
-                        check=False,
                     )
-                except subprocess.TimeoutExpired as exc:
-                    raise NotStarted("before command timed out") from exc
                 except OSError as exc:
                     raise NotStarted(f"before command failed: {exc}") from exc
+
+                b_out = bytearray()
+                b_err = bytearray()
+                b_lock = threading.Lock()
+                b_open = [True]
+
+                def _drain_before(stream: Any, target: bytearray) -> None:
+                    fd = stream.fileno()
+                    try:
+                        while True:
+                            chunk = os.read(fd, 4096)
+                            if not chunk:
+                                break
+                            with b_lock:
+                                if not b_open[0]:
+                                    break
+                                if len(target) < 4096:
+                                    target.extend(chunk[: 4096 - len(target)])
+                    except OSError:
+                        pass
+
+                bt_out = threading.Thread(target=_drain_before, args=(bproc.stdout, b_out), daemon=True)
+                bt_err = threading.Thread(target=_drain_before, args=(bproc.stderr, b_err), daemon=True)
+                bt_out.start()
+                bt_err.start()
+
+                before_timed_out = False
+                try:
+                    bproc.wait(timeout=max(0.01, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    before_timed_out = True
+                    try:
+                        bproc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        bproc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+
+                b_drain_deadline = time.monotonic() + 2.0
+                for bt in (bt_out, bt_err):
+                    bt.join(timeout=max(0.0, b_drain_deadline - time.monotonic()))
+                with b_lock:
+                    b_open[0] = False
+                    out_bytes = bytes(b_out)
+                    err_bytes = bytes(b_err)
+                if bproc.stdout is not None and not bt_out.is_alive():
+                    try:
+                        bproc.stdout.close()
+                    except OSError:
+                        pass
+                if bproc.stderr is not None and not bt_err.is_alive():
+                    try:
+                        bproc.stderr.close()
+                    except OSError:
+                        pass
+
+                if before_timed_out:
+                    raise NotStarted("before command timed out")
                 if bproc.returncode != 0:
-                    detail = (
-                        bproc.stderr.decode("utf-8", errors="replace").strip()
-                        or bproc.stdout.decode("utf-8", errors="replace").strip()
+                    detail = _proc_detail(err_bytes, out_bytes)
+                    base_msg = f"before command exited with status {bproc.returncode}"
+                    suffix = f": {detail}" if detail else ""
+                    raise NotStarted(
+                        f"{base_msg}{suffix}",
+                        journal_reason=base_msg,
                     )
-                    suffix = f": {detail[:200]}" if detail else ""
-                    raise NotStarted(f"before command exited with status {bproc.returncode}{suffix}")
 
             probe_dir = os.path.join(store.tree_dir, ".git")
             if not os.path.isdir(probe_dir):
@@ -1844,7 +1978,8 @@ def _run_mode() -> None:
             except OSError as exc:
                 raise NotStarted(f"{remote_argv[0]}: {exc.strerror or exc}") from exc
         except (NotStarted, _LayoutError, ValueError, OSError) as exc:
-            _refuse(str(exc) or "failed before start")
+            jr = exc.journal_reason if isinstance(exc, NotStarted) else ""
+            _refuse(str(exc) or "failed before start", journal_reason=jr)
             return
 
         try:
@@ -1918,7 +2053,10 @@ def _run_mode() -> None:
                 )
                 channel.send_json({"type": "reports", "dirs": report_dirs})
                 if report_dirs:
-                    _stream_reports(channel, store.tree_dir, report_dirs)
+                    try:
+                        _stream_reports(channel, store.tree_dir, report_dirs)
+                    except _ReportStreamError as exc:
+                        channel.send_json({"type": "reports_error", "reason": str(exc)})
                 channel.send_json({"type": "end"})
         except OSError:
             return
@@ -1960,12 +2098,22 @@ def _run_mode() -> None:
         except OSError:
             pass
         reader_thread.join(timeout=0.05)
+        exc_type, exc_val, exc_tb = sys.exc_info()
+        unhandled = exc_type is not None and not issubclass(exc_type, SystemExit)
         if (
             reader_thread.is_alive()
             or watchdog_thread.is_alive()
             or (t_out is not None and t_out.is_alive())
             or (t_err is not None and t_err.is_alive())
         ):
+            if unhandled:
+                if sys.stderr is not None:
+                    try:
+                        traceback.print_exception(exc_type, exc_val, exc_tb, file=sys.stderr)
+                        sys.stderr.flush()
+                    except OSError:
+                        pass
+                os._exit(1)
             os._exit(0)
 
 

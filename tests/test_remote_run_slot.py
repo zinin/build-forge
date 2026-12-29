@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from remote_run.helper import FileLock
+from remote_run.helper import FileLock, is_locked
 from tests.remote_fakes import REPO_ROOT, Sandbox
 
 
@@ -71,6 +71,21 @@ class SlotTests(unittest.TestCase):
             (a.acquire(shared=True), b.acquire(shared=True), c.acquire(wait=0)),
             (True, True, False),
         )
+
+    def test_is_locked_allows_shared_locks_and_detects_exclusive_locks(self) -> None:
+        lock_path = str(self.box.here / "probe-shared.lock")
+        lock = FileLock(lock_path)
+        self.addCleanup(lock.release)
+
+        self.assertFalse(is_locked(lock_path))
+        self.assertTrue(lock.acquire(shared=True, wait=0))
+        self.assertFalse(is_locked(lock_path))
+        lock.release()
+
+        self.assertTrue(lock.acquire(shared=False, wait=0))
+        self.assertTrue(is_locked(lock_path))
+        lock.release()
+        self.assertFalse(is_locked(lock_path))
 
     def test_here_flag_takes_the_slot_when_free_and_respects_exclusive(self) -> None:
         self.box.write("slow", "60")
