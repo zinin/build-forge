@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 import threading
 from pathlib import Path
 from typing import Sequence
 
-from remote_run import commands, config, here, machine, worktree
+from remote_run import commands, config, here, machine, session, snapshot, worktree
 from remote_run.helper import FileLock, is_locked
 from remote_run.timing import Timing
 
@@ -122,19 +123,53 @@ def main(argv: Sequence[str] | None = None, *, timing: Timing = Timing()) -> int
         return _status(args, timing=timing)
 
     if "--" not in args:
-        _say("usage: remote-run [--here] -- <command> [args...] | remote-run status")
+        _say(
+            "usage: remote-run [--here | --on NAME] [--fresh] -- <command> [args...]"
+            " | remote-run status"
+        )
         return _finish(2)
 
     sep = args.index("--")
     opts = args[:sep]
     cmd_argv = args[sep + 1 :]
     force_here = False
-    for opt in opts:
+    on_name: str | None = None
+    fresh = False
+    idx = 0
+    while idx < len(opts):
+        opt = opts[idx]
         if opt == "--here":
             force_here = True
+            idx += 1
+        elif opt == "--fresh":
+            fresh = True
+            idx += 1
+        elif opt == "--on":
+            if on_name is not None:
+                _say("duplicate option: --on")
+                return _finish(2)
+            if idx + 1 >= len(opts) or not opts[idx + 1]:
+                _say("option --on requires a machine name")
+                return _finish(2)
+            on_name = opts[idx + 1]
+            idx += 2
+        elif opt.startswith("--on="):
+            if on_name is not None:
+                _say("duplicate option: --on")
+                return _finish(2)
+            val = opt.split("=", 1)[1]
+            if not val:
+                _say("option --on requires a machine name")
+                return _finish(2)
+            on_name = val
+            idx += 1
         else:
             _say(f"unknown option: {opt}")
             return _finish(2)
+
+    if force_here and on_name is not None:
+        _say("cannot combine --here and --on")
+        return _finish(2)
 
     cwd = Path.cwd()
     wt = worktree.find(cwd)
@@ -149,9 +184,58 @@ def main(argv: Sequence[str] | None = None, *, timing: Timing = Timing()) -> int
     try:
         cfg = config.load()
     except config.ConfigError as exc:
+        if on_name is not None:
+            _say(f"config error: {exc}")
+            return _finish(75)
         _say(f"config error: {exc}")
         _say(f"running here: config error: {exc}")
         return _finish(here.run(command.argv, cwd, timing=timing, say=_say))
+
+    if on_name is not None:
+        if cfg is None:
+            _say(f'unknown machine: "{on_name}"')
+            return _finish(2)
+        target_machine = next((m for m in cfg.machines if m.name == on_name), None)
+        if target_machine is None:
+            _say(f'unknown machine: "{on_name}"')
+            return _finish(2)
+        if wt is None:
+            _say(f'"{target_machine.name}" did not start: not inside a git worktree')
+            return _finish(75)
+        repo = cfg.repo_for(wt)
+        if repo is None:
+            _say(
+                f'"{target_machine.name}" did not start:'
+                " this repository is not in the config"
+            )
+            return _finish(75)
+        with tempfile.TemporaryDirectory(prefix="remote-run-snap-") as snap_dir:
+            snap_store = Path(snap_dir)
+            try:
+                snap = snapshot.take(wt, snap_store)
+            except (snapshot.Unsupported, worktree.GitError) as exc:
+                _say(f'"{target_machine.name}" did not start: {exc}')
+                return _finish(75)
+            job = session.Job(
+                worktree=wt,
+                repo=repo,
+                command=command,
+                cwd=cwd,
+                snapshot=snap,
+                store=snap_store,
+                fresh=fresh,
+            )
+            try:
+                outcome = session.run_on(target_machine, job, timing, _say)
+            except session.Cancelled as exc:
+                return _finish(128 + exc.signum)
+        if outcome.state == "finished":
+            return _finish(outcome.code)
+        if outcome.state == "not started":
+            _say(f'"{target_machine.name}" did not start: {outcome.reason}')
+            return _finish(75)
+        _say(outcome.reason or f'connection to "{target_machine.name}" lost')
+        return _finish(75)
 
     if cfg is None:
         _say("running here: no config")

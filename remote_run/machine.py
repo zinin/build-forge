@@ -8,7 +8,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
 
 from remote_run.config import Machine
 from remote_run.helper import Channel
@@ -51,6 +51,7 @@ def open_helper(
     mode: str,
     *,
     service: Sequence[str] = (),
+    on_spawn: Callable[[subprocess.Popen[bytes]], None] | None = None,
 ) -> subprocess.Popen[bytes]:
     helper_bytes = Path(__file__).with_name("helper.py").read_bytes()
     remote_cmd = shlex.join(
@@ -62,11 +63,13 @@ def open_helper(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
+    if on_spawn is not None:
+        on_spawn(proc)
     assert proc.stdin is not None
     try:
         proc.stdin.write(helper_bytes)
         proc.stdin.flush()
-    except BrokenPipeError:
+    except (BrokenPipeError, OSError):
         pass
     return proc
 
@@ -194,19 +197,27 @@ def probe_all(
 
     def _probe_one(idx: int, machine: Machine) -> None:
         slot: _SlotProc | None = None
+        def _register(proc: subprocess.Popen[bytes]) -> None:
+            nonlocal slot
+            new_slot = _SlotProc(proc)
+            slot = new_slot
+            with state_lock:
+                if timed_out[idx]:
+                    new_slot.kill_if_alive()
+                else:
+                    slots[idx] = new_slot
+
         try:
             try:
-                proc = open_helper(machine, "probe")
+                proc = open_helper(machine, "probe", on_spawn=_register)
             except OSError as exc:
                 results[idx] = Probe(machine=machine, error=str(exc))
                 return
 
-            slot = _SlotProc(proc)
             with state_lock:
                 if timed_out[idx]:
                     results[idx] = Probe(machine=machine, error=timeout_msg)
                     return
-                slots[idx] = slot
 
             assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
             channel = Channel(proc.stdout, proc.stdin)

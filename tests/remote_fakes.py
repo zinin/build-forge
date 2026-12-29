@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import fcntl
+import functools
 import json
 import os
 import shutil
@@ -15,6 +16,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Callable, Iterator, Mapping, Sequence
 
+from remote_run import worktree
 from remote_run.timing import Timing
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -207,6 +209,7 @@ THERE_HOME = {there_home!r}
 THERE_PATH = {there_path!r}
 THERE_TMP = {there_tmp!r}
 THERE_POWER = {there_power!r}
+EXTRA_ENV = {extra_env!r}
 
 _OPTS_WITH_ARG = set("BbcDEeFIiJLlmoOPpQRSWw")
 
@@ -278,6 +281,7 @@ def main():
         "GIT_CONFIG_NOSYSTEM": "1",
         "BUILD_FORGE_POWER_SUPPLY": THERE_POWER,
     }}
+    remote_env.update(EXTRA_ENV)
     os.makedirs(THERE_TMP, exist_ok=True)
     child = subprocess.Popen(
         ["/bin/sh", "-c", remote_cmd],
@@ -604,6 +608,21 @@ if __name__ == "__main__":
     main()
 """
 
+_REAL_SYSTEMD_WRAPPER_TEMPLATE = """\
+#!/usr/bin/env python3
+import os
+import sys
+
+REAL_SYSTEMD_RUN = {real_systemd_run!r}
+SETENVS = {setenvs!r}
+
+cmd = [REAL_SYSTEMD_RUN]
+for item in SETENVS:
+    cmd.append(f"--setenv={{item}}")
+cmd.extend(sys.argv[1:])
+os.execv(REAL_SYSTEMD_RUN, cmd)
+"""
+
 _FAKE_CARGO_TEMPLATE = """\
 #!/usr/bin/env python3
 import os
@@ -611,19 +630,29 @@ import sys
 from pathlib import Path
 
 VERSION_FILE = Path({version_file!r})
+CALLS_FILE = {calls_file!r}
 
 
 def main():
     args = sys.argv[1:]
-    if args and args[0] in ("-V", "--version"):
+    is_version = bool(args) and (
+        args[0] in ("-V", "--version")
+        or (args[0].startswith("+") and len(args) > 1 and args[1] in ("-V", "--version"))
+    )
+    if is_version:
         version = "cargo 1.93.1"
         if VERSION_FILE.exists():
             version = VERSION_FILE.read_text(encoding="utf-8").strip()
         sys.stdout.write(version + "\\n")
         sys.stdout.flush()
         sys.exit(0)
+    cwd = os.getcwd()
+    if CALLS_FILE:
+        with open(CALLS_FILE, "a", encoding="utf-8") as fh:
+            fh.write(cwd + "\\n")
+            fh.flush()
     sys.stdout.write(f"args: {{' '.join(args)}}\\n")
-    sys.stdout.write(f"cwd: {{os.getcwd()}}\\n")
+    sys.stdout.write(f"cwd: {{cwd}}\\n")
     sys.stdout.flush()
     sys.exit(0)
 
@@ -678,14 +707,47 @@ def _minimal_path(extra: tuple[Path, ...] = ()) -> str:
     return os.pathsep.join(parts)
 
 
+@functools.lru_cache(maxsize=1)
+def user_systemd_works() -> bool:
+    systemd_run = shutil.which("systemd-run")
+    systemctl = shutil.which("systemctl")
+    if not systemd_run or not systemctl:
+        return False
+    try:
+        state_proc = subprocess.run(
+            [systemctl, "--user", "is-system-running"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=5,
+            check=False,
+        )
+        state = state_proc.stdout.decode("utf-8", errors="replace").strip()
+        if state not in ("running", "degraded"):
+            return False
+        probe = subprocess.run(
+            [systemd_run, "--user", "--pipe", "--wait", "--collect", "--quiet", "--", "true"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=5,
+            check=False,
+        )
+        return probe.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 class Sandbox:
-    def __init__(self) -> None:
+    def __init__(self, *, real_systemd: bool = False) -> None:
+        self._real_systemd = real_systemd
         self._tmp = tempfile.TemporaryDirectory(prefix="remote-run-test-")
         self.root = Path(self._tmp.name).resolve()
         self.here = self.root / "here"
         self.there = self.root / "there"
         self.repo = self.here / "repo"
         self.config_path = self.here / ".config" / "build-forge" / "remote.toml"
+        self._remote_root = self.there / "cache"
 
         self._bin_dir = self.root / "bin"
         self._runs_dir = self.root / "runs"
@@ -721,7 +783,7 @@ class Sandbox:
 
         self._run_counter = 0
         self._procs: list[subprocess.Popen[str]] = []
-        self._run_files: dict[subprocess.Popen[str], tuple[Path, Path]] = {}
+        self._run_files: dict[subprocess.Popen[str], tuple[Path | None, Path]] = {}
         self._default_lock = self.here / ".local" / "state" / "build-forge" / "slot.lock"
         self._lock = self._default_lock
 
@@ -735,6 +797,12 @@ class Sandbox:
 
     def _install_remote_fakes(self) -> None:
         there_path = _minimal_path((self._there_bin,))
+        extra_env: dict[str, str] = {}
+        if self._real_systemd:
+            for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+                val = os.environ.get(key)
+                if val:
+                    extra_env[key] = val
         self._write_executable(
             self.here / "bin" / "ssh",
             _FAKE_SSH_TEMPLATE.format(
@@ -742,32 +810,66 @@ class Sandbox:
                 there_path=there_path,
                 there_tmp=str(self._there_tmp),
                 there_power=str(self._there_power),
+                extra_env=extra_env,
             ),
         )
-        self._write_executable(
-            self._there_bin / "systemd-run",
-            _FAKE_SYSTEMD_RUN_TEMPLATE.format(
-                units_dir=str(self._there_units),
-                args_file=str(self._service_args_file),
-            ),
-        )
-        self._write_executable(
-            self._there_bin / "systemctl",
-            _FAKE_SYSTEMCTL_TEMPLATE.format(
-                units_dir=str(self._there_units),
-                state_file=str(self.there / "systemd-state"),
-            ),
-        )
+        if self._real_systemd:
+            real_systemd_run = shutil.which("systemd-run") or "/usr/bin/systemd-run"
+            setenvs = [
+                f"HOME={self.there}",
+                f"PATH={there_path}",
+                f"TMPDIR={self._there_tmp}",
+                "GIT_CONFIG_NOSYSTEM=1",
+                f"BUILD_FORGE_POWER_SUPPLY={self._there_power}",
+            ]
+            for key, val in extra_env.items():
+                setenvs.append(f"{key}={val}")
+            self._write_executable(
+                self._there_bin / "systemd-run",
+                _REAL_SYSTEMD_WRAPPER_TEMPLATE.format(
+                    real_systemd_run=real_systemd_run,
+                    setenvs=setenvs,
+                ),
+            )
+        else:
+            self._write_executable(
+                self._there_bin / "systemd-run",
+                _FAKE_SYSTEMD_RUN_TEMPLATE.format(
+                    units_dir=str(self._there_units),
+                    args_file=str(self._service_args_file),
+                ),
+            )
+            self._write_executable(
+                self._there_bin / "systemctl",
+                _FAKE_SYSTEMCTL_TEMPLATE.format(
+                    units_dir=str(self._there_units),
+                    state_file=str(self.there / "systemd-state"),
+                ),
+            )
         self._write_executable(
             self._there_bin / "cargo",
             _FAKE_CARGO_TEMPLATE.format(
                 version_file=str(self.there / "cargo-version"),
+                calls_file=str(self._calls_file),
             ),
         )
         self._write_executable(
             self._there_bin / "java",
             _FAKE_JAVA_TEMPLATE.format(
                 version_file=str(self.there / "java-version"),
+            ),
+        )
+        self._write_executable(
+            self.here / "bin" / "cargo",
+            _FAKE_CARGO_TEMPLATE.format(
+                version_file=str(self.here / "cargo-version"),
+                calls_file="",
+            ),
+        )
+        self._write_executable(
+            self.here / "bin" / "java",
+            _FAKE_JAVA_TEMPLATE.format(
+                version_file=str(self.here / "java-version"),
             ),
         )
 
@@ -874,6 +976,16 @@ class Sandbox:
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
         self.config_path.write_text("\n".join(lines), encoding="utf-8")
 
+        if machine_cfgs:
+            raw_root = machine_cfgs[0].get("root")
+            if isinstance(raw_root, Path):
+                self._remote_root = raw_root
+            elif isinstance(raw_root, str) and raw_root:
+                if raw_root.startswith("~/"):
+                    self._remote_root = self.there / raw_root[2:].lstrip("/")
+                else:
+                    self._remote_root = Path(raw_root)
+
         raw_lock = local_cfg.get("lock")
         if isinstance(raw_lock, Path):
             self._lock = raw_lock
@@ -917,6 +1029,7 @@ class Sandbox:
         env: Mapping[str, str] = _EMPTY_ENV,
         stdin: str = "",
         timing: Timing = FAST,
+        stdout_pipe: bool = False,
     ) -> subprocess.Popen[str]:
         self._run_counter += 1
         prefix = self._runs_dir / f"run-{self._run_counter}"
@@ -929,6 +1042,20 @@ class Sandbox:
         child_env.update(env)
 
         payload = json.dumps({"argv": list(args), "timing": dataclasses.asdict(timing)})
+        if stdout_pipe:
+            with open(in_path, "rb") as in_fh, open(err_path, "wb") as err_fh:
+                proc = subprocess.Popen(
+                    [sys.executable, str(self._runner_path), payload],
+                    cwd=self.repo if cwd is None else Path(cwd),
+                    env=child_env,
+                    stdin=in_fh,
+                    stdout=subprocess.PIPE,
+                    stderr=err_fh,
+                    text=True,
+                )
+            self._procs.append(proc)
+            self._run_files[proc] = (None, err_path)
+            return proc
         with open(in_path, "rb") as in_fh, open(out_path, "wb") as out_fh, open(err_path, "wb") as err_fh:
             proc = subprocess.Popen(
                 [sys.executable, str(self._runner_path), payload],
@@ -944,9 +1071,16 @@ class Sandbox:
         return proc
 
     def finish(self, p: subprocess.Popen[str], sec: float = 15) -> subprocess.CompletedProcess[str]:
-        code = p.wait(timeout=sec)
         out_path, err_path = self._run_files[p]
-        stdout = out_path.read_text(encoding="utf-8", errors="replace")
+        if out_path is None:
+            stdout = ""
+            if p.stdout is not None and not p.stdout.closed:
+                stdout = p.stdout.read()
+                p.stdout.close()
+            code = p.wait(timeout=sec)
+        else:
+            code = p.wait(timeout=sec)
+            stdout = out_path.read_text(encoding="utf-8", errors="replace")
         stderr = err_path.read_text(encoding="utf-8", errors="replace")
         return subprocess.CompletedProcess(p.args, code, stdout, stderr)
 
@@ -1120,10 +1254,36 @@ class Sandbox:
         found.sort()
         return found
 
+    def _ssh_pids(self) -> list[int]:
+        return self._pids_matching(
+            str(self.here / "bin" / "ssh").encode("utf-8"), exact_arg=True
+        )
+
+    def cut(self) -> None:
+        for pid in self._ssh_pids():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    def freeze(self) -> None:
+        for pid in self._ssh_pids():
+            try:
+                os.kill(pid, signal.SIGSTOP)
+            except OSError:
+                pass
+
+    def tree(self) -> Path:
+        wt = worktree.find(self.repo)
+        assert wt is not None
+        repo_slug, tree_slug = worktree.names(wt)
+        return self._remote_root / repo_slug / "trees" / tree_slug
+
     def sleepers(self) -> list[int]:
         return self._pids_matching(str(self._sleeper_path).encode("utf-8"), exact_arg=True)
 
     def close(self) -> None:
+        self.cut()
         for proc in self._procs:
             if proc.poll() is None:
                 try:

@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import queue
 import re
 import shutil
 import stat
@@ -15,7 +16,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, BinaryIO, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+from typing import Any, BinaryIO, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
 
 
 class FileLock:
@@ -1122,6 +1123,465 @@ def remember(store: Store, source: str, now: float) -> None:
         raise
 
 
+_REMOTE_ENV_BASELINE: Tuple[str, ...] = (
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "PATH",
+    "TMPDIR",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "DOCKER_HOST",
+    "JAVA_HOME",
+    "ANDROID_HOME",
+    "GRADLE_USER_HOME",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "BUILD_FORGE_POWER_SUPPLY",
+)
+
+
+def _parse_jdk_major(text: str) -> Optional[str]:
+    version_str: Optional[str] = None
+    for line in text.splitlines():
+        if "version" in line.lower():
+            match = re.search(r'"([^"]+)"', line)
+            if match:
+                version_str = match.group(1)
+                break
+    if version_str is None:
+        match = re.search(r'"(\d+(?:\.\d+)*[^"]*)"', text)
+        if match:
+            version_str = match.group(1)
+    if version_str is None:
+        match = re.search(r"\b(?:openjdk|java)\s+(\d+(?:\.\d+)*)", text, re.IGNORECASE)
+        if match:
+            version_str = match.group(1)
+    if not version_str:
+        return None
+    m_old = re.match(r"^1\.(\d+)", version_str)
+    if m_old:
+        return f"JDK {int(m_old.group(1))}"
+    m_new = re.match(r"^(\d+)", version_str)
+    if m_new:
+        return f"JDK {int(m_new.group(1))}"
+    return None
+
+
+def toolchain(
+    tool: str,
+    argv: Sequence[str],
+    cwd: str,
+    env: Mapping[str, str],
+) -> Optional[str]:
+    env_dict = {str(k): str(v) for k, v in env.items()}
+    if tool == "cargo":
+        cargo_bin = shutil.which("cargo", path=env_dict.get("PATH", ""))
+        if not cargo_bin:
+            raise NotStarted("cargo not found")
+        cmd = [cargo_bin]
+        if len(argv) > 1 and isinstance(argv[1], str) and argv[1].startswith("+"):
+            cmd.append(argv[1])
+        cmd.append("--version")
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=cwd,
+                env=env_dict,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=15,
+                check=False,
+            )
+        except (FileNotFoundError, PermissionError) as exc:
+            raise NotStarted("cargo not found") from exc
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if proc.returncode != 0:
+            return None
+        text = (
+            proc.stdout.decode("utf-8", errors="replace")
+            + "\n"
+            + proc.stderr.decode("utf-8", errors="replace")
+        )
+        match = re.search(r"\bcargo\s+(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.]+)?)", text)
+        return f"cargo {match.group(1)}" if match else None
+
+    if tool == "gradle":
+        java_home = env_dict.get("JAVA_HOME", "")
+        if java_home:
+            java_bin = os.path.join(os.path.expanduser(java_home), "bin", "java")
+            if not (os.path.isfile(java_bin) and os.access(java_bin, os.X_OK)):
+                raise NotStarted(f"java not found at {java_bin}")
+        else:
+            found = shutil.which("java", path=env_dict.get("PATH", ""))
+            if not found:
+                raise NotStarted("java not found")
+            java_bin = found
+        try:
+            proc = subprocess.run(
+                [java_bin, "-version"],
+                cwd=cwd,
+                env=env_dict,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=15,
+                check=False,
+            )
+        except (FileNotFoundError, PermissionError) as exc:
+            raise NotStarted("java not found") from exc
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if proc.returncode != 0:
+            return None
+        text = (
+            proc.stderr.decode("utf-8", errors="replace")
+            + "\n"
+            + proc.stdout.decode("utf-8", errors="replace")
+        )
+        return _parse_jdk_major(text)
+
+    return None
+
+
+def _run_mode() -> None:
+    channel = Channel(sys.stdin.buffer, sys.stdout.buffer)
+    msg_queue: Any = queue.Queue()
+    watch_cond = threading.Condition()
+    watch_state: Dict[str, Any] = {
+        "watching": True,
+        "last_seen": time.monotonic(),
+        "silence": 60.0,
+    }
+
+    def _stop_watching() -> None:
+        with watch_cond:
+            watch_state["watching"] = False
+            watch_cond.notify_all()
+
+    def _set_silence(seconds: float) -> None:
+        with watch_cond:
+            watch_state["silence"] = max(0.1, float(seconds))
+            watch_state["last_seen"] = time.monotonic()
+            watch_cond.notify_all()
+
+    def _reader_loop() -> None:
+        while True:
+            try:
+                frame = channel.receive()
+            except OSError:
+                frame = None
+            if frame is None:
+                with watch_cond:
+                    if watch_state["watching"]:
+                        os._exit(75)
+                msg_queue.put(None)
+                return
+            kind, payload = frame
+            with watch_cond:
+                watch_state["last_seen"] = time.monotonic()
+            if kind == b"H":
+                continue
+            if kind == b"J":
+                try:
+                    msg = json.loads(payload.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    with watch_cond:
+                        if watch_state["watching"]:
+                            os._exit(75)
+                    msg_queue.put(None)
+                    return
+                if isinstance(msg, dict) and msg.get("type") == "done":
+                    _stop_watching()
+                    msg_queue.put(msg)
+                    return
+                msg_queue.put(msg)
+
+    def _watchdog_loop() -> None:
+        while True:
+            with watch_cond:
+                if not watch_state["watching"]:
+                    return
+                now = time.monotonic()
+                remaining = (watch_state["last_seen"] + watch_state["silence"]) - now
+                if remaining <= 0:
+                    os._exit(75)
+                watch_cond.wait(timeout=min(remaining, 0.2))
+
+    reader_thread = threading.Thread(target=_reader_loop, daemon=True)
+    watchdog_thread = threading.Thread(target=_watchdog_loop, daemon=True)
+    reader_thread.start()
+    watchdog_thread.start()
+
+    locks: List[FileLock] = []
+    store: Optional[Store] = None
+    bares: Dict[str, str] = {}
+    laid_out = False
+    source = ""
+    child: Optional[subprocess.Popen] = None
+    t_out: Optional[threading.Thread] = None
+    t_err: Optional[threading.Thread] = None
+
+    def _refuse(reason: str) -> None:
+        _stop_watching()
+        try:
+            channel.send_json({"type": "refused", "reason": reason})
+        except OSError:
+            pass
+
+    try:
+        run_msg = msg_queue.get()
+        if not isinstance(run_msg, dict) or run_msg.get("type") != "run":
+            _refuse("expected run message")
+            return
+
+        _set_silence(float(run_msg.get("silence", 60.0)))
+        max_minutes = float(run_msg.get("max_minutes", 60.0))
+
+        try:
+            store = Store(str(run_msg["root"]), str(run_msg["repo"]), str(run_msg["tree"]))
+            locks = reserve(
+                store,
+                int(run_msg.get("slots", 1)),
+                str(run_msg.get("unit", "")),
+                float(run_msg.get("stop_wait", 15.0)),
+            )
+            make_room(store, int(run_msg.get("min_free_bytes", 0)), time.time())
+            if bool(run_msg.get("fresh", False)):
+                _safe_rmtree(store.tree_dir, within=store.root)
+            part_paths = [str(p) for p in run_msg.get("part_paths", ())]
+            for part_path in part_paths:
+                bares[part_path] = store.bare(part_path)
+        except (NotStarted, ValueError, KeyError, TypeError, OSError) as exc:
+            _refuse(str(exc) or "failed to prepare worktree")
+            return
+
+        try:
+            channel.send_json(
+                {
+                    "type": "ready",
+                    "tree_dir": os.path.realpath(store.tree_dir),
+                    "bares": bares,
+                }
+            )
+        except OSError:
+            return
+
+        go_msg = msg_queue.get()
+        if not isinstance(go_msg, dict) or go_msg.get("type") != "go":
+            _refuse("expected go message")
+            return
+
+        source = str(go_msg.get("source", ""))
+        try:
+            lay_out(
+                store,
+                go_msg.get("parts") or (),
+                go_msg.get("absent") or (),
+                go_msg.get("keep") or (),
+            )
+            laid_out = True
+
+            build_env: Dict[str, str] = {}
+            for key in _REMOTE_ENV_BASELINE:
+                val = os.environ.get(key)
+                if val is not None:
+                    build_env[key] = val
+            raw_fwd = go_msg.get("env")
+            if isinstance(raw_fwd, dict):
+                for key, val in raw_fwd.items():
+                    build_env[str(key)] = str(val)
+            raw_mach = go_msg.get("machine_env")
+            if isinstance(raw_mach, dict):
+                for key, val in raw_mach.items():
+                    build_env[str(key)] = str(val)
+            build_env["RUSTUP_AUTO_INSTALL"] = "0"
+
+            cwd_rel = str(go_msg.get("cwd_rel", ""))
+            cwd_comps = _validate_relpath(cwd_rel, allow_empty=True)
+            remote_cwd = _resolve_layout_dir(store, cwd_comps, allow_leaf_symlink=False)
+            if not os.path.isdir(remote_cwd):
+                raise NotStarted(f"working directory does not exist: {cwd_rel or '.'}")
+
+            tool = str(go_msg.get("tool", ""))
+            raw_argv = go_msg.get("argv") or ()
+            remote_argv = [str(arg) for arg in raw_argv]
+            if not remote_argv:
+                raise NotStarted("empty command")
+
+            program = str(go_msg.get("program", ""))
+            if program not in ("gradle", "cargo"):
+                prog_comps = _validate_relpath(program, allow_empty=False)
+                remote_prog = _resolve_layout_dir(store, prog_comps, allow_leaf_symlink=False)
+                if os.path.isabs(remote_argv[0]):
+                    remote_argv[0] = remote_prog
+
+            if tool == "gradle" and "--no-daemon" not in remote_argv[1:]:
+                remote_argv.append("--no-daemon")
+
+            remote_tc = toolchain(tool, remote_argv, remote_cwd, build_env)
+            local_tc = go_msg.get("local_toolchain")
+            if local_tc is not None and remote_tc is not None and remote_tc != str(local_tc):
+                raise NotStarted(f"toolchain mismatch: {remote_tc} there, {local_tc} here")
+
+            before = [str(item) for item in (go_msg.get("before") or ())]
+            if before:
+                try:
+                    bproc = subprocess.run(
+                        before,
+                        cwd=store.tree_dir,
+                        env=build_env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        timeout=max(1.0, max_minutes * 60.0),
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise NotStarted("before command timed out") from exc
+                except OSError as exc:
+                    raise NotStarted(f"before command failed: {exc}") from exc
+                if bproc.returncode != 0:
+                    detail = (
+                        bproc.stderr.decode("utf-8", errors="replace").strip()
+                        or bproc.stdout.decode("utf-8", errors="replace").strip()
+                    )
+                    suffix = f": {detail[:200]}" if detail else ""
+                    raise NotStarted(f"before command exited with status {bproc.returncode}{suffix}")
+
+            try:
+                child = subprocess.Popen(
+                    remote_argv,
+                    cwd=remote_cwd,
+                    env=build_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+            except OSError as exc:
+                raise NotStarted(f"{remote_argv[0]}: {exc.strerror or exc}") from exc
+        except (NotStarted, _LayoutError, ValueError, OSError) as exc:
+            _refuse(str(exc) or "failed before start")
+            return
+
+        try:
+            channel.send_json({"type": "started"})
+        except OSError:
+            return
+
+        stream_lock = threading.Lock()
+        stream_open = [True]
+
+        def _pump(stream: Any, kind: bytes) -> None:
+            fd = stream.fileno()
+            try:
+                while True:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    with stream_lock:
+                        if not stream_open[0]:
+                            break
+                        channel.send(kind, chunk)
+            except OSError:
+                pass
+
+        t_out = threading.Thread(target=_pump, args=(child.stdout, b"O"), daemon=True)
+        t_err = threading.Thread(target=_pump, args=(child.stderr, b"E"), daemon=True)
+        t_out.start()
+        t_err.start()
+
+        timed_out = False
+        rc = 0
+        try:
+            rc = child.wait(timeout=max(0.01, max_minutes * 60.0))
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                child.terminate()
+            except OSError:
+                pass
+            try:
+                child.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    child.kill()
+                except OSError:
+                    pass
+                try:
+                    child.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+
+        drain_deadline = time.monotonic() + 2.0
+        for thread in (t_out, t_err):
+            thread.join(timeout=max(0.0, drain_deadline - time.monotonic()))
+        with stream_lock:
+            stream_open[0] = False
+
+        try:
+            if timed_out:
+                channel.send_json(
+                    {"type": "timeout", "reason": f"exceeded max_minutes ({max_minutes:g})"}
+                )
+                channel.send_json({"type": "end"})
+            else:
+                code = 128 + (-rc) if rc < 0 else rc
+                channel.send_json({"type": "exit", "code": code})
+                channel.send_json({"type": "reports", "dirs": []})
+                channel.send_json({"type": "end"})
+        except OSError:
+            return
+
+        try:
+            msg_queue.get(timeout=5.0)
+        except queue.Empty:
+            pass
+        _stop_watching()
+
+        if laid_out and store is not None:
+            try:
+                remember(store, source, time.time())
+            except OSError:
+                pass
+        if bares and store is not None:
+            _gc_auto_bares(set(bares.values()), store.root)
+    finally:
+        _stop_watching()
+        watchdog_thread.join(timeout=0.2)
+        if child is not None:
+            if child.stdout is not None and (t_out is None or not t_out.is_alive()):
+                try:
+                    child.stdout.close()
+                except OSError:
+                    pass
+            if child.stderr is not None and (t_err is None or not t_err.is_alive()):
+                try:
+                    child.stderr.close()
+                except OSError:
+                    pass
+        for lock in reversed(locks):
+            try:
+                lock.release()
+            except OSError:
+                pass
+        try:
+            sys.stdout.buffer.flush()
+        except OSError:
+            pass
+        reader_thread.join(timeout=0.05)
+        if (
+            reader_thread.is_alive()
+            or watchdog_thread.is_alive()
+            or (t_out is not None and t_out.is_alive())
+            or (t_err is not None and t_err.is_alive())
+        ):
+            os._exit(0)
+
+
 def main() -> None:
     mode = sys.argv[2] if len(sys.argv) > 2 else ""
     if mode == "probe":
@@ -1138,7 +1598,8 @@ def main() -> None:
         channel.send_json(probe(request))
         return
     if mode == "run":
-        raise NotImplementedError("run mode not implemented yet")
+        _run_mode()
+        return
     raise ValueError(f"unknown helper mode: {mode!r}")
 
 

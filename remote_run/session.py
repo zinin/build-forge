@@ -1,0 +1,720 @@
+from __future__ import annotations
+
+import io
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+from remote_run import helper, machine as machine_mod, snapshot, worktree
+from remote_run.commands import Command
+from remote_run.config import Machine, Repo
+from remote_run.helper import Channel
+from remote_run.snapshot import Snapshot
+from remote_run.timing import Timing
+from remote_run.worktree import GitError, Worktree
+
+_EXACT_FORWARDED = frozenset(
+    {
+        "JAVA_HOME",
+        "LANG",
+        "LC_ALL",
+        "TZ",
+        "GRADLE_OPTS",
+        "JAVA_TOOL_OPTIONS",
+        "RUSTFLAGS",
+        "RUSTUP_TOOLCHAIN",
+    }
+)
+_FORWARDED_PREFIXES = (
+    "ORG_GRADLE_PROJECT_",
+    "CARGO_",
+    "RUST_",
+    "RUSTC",
+    "RUSTDOC",
+)
+_EXCLUDED_CACHE_VARS = frozenset(
+    {
+        "CARGO_HOME",
+        "CARGO_TARGET_DIR",
+        "CARGO_BUILD_TARGET_DIR",
+        "CARGO_INSTALL_ROOT",
+        "RUSTUP_HOME",
+    }
+)
+_SECRET_WORDS = (
+    "TOKEN",
+    "PASSWORD",
+    "SECRET",
+    "CREDENTIAL",
+    "PRIVATE",
+    "API_KEY",
+)
+_CANCEL_SIGNALS = tuple(
+    sig
+    for name in ("SIGINT", "SIGTERM", "SIGHUP")
+    if (sig := getattr(signal, name, None)) is not None
+)
+
+
+@dataclass(frozen=True)
+class Job:
+    worktree: Worktree
+    repo: Repo
+    command: Command
+    cwd: Path
+    snapshot: Snapshot
+    store: Path
+    fresh: bool
+
+
+@dataclass(frozen=True)
+class Outcome:
+    state: str
+    code: int = 75
+    reason: str = ""
+    transfer_sec: float = 0.0
+    run_sec: float = 0.0
+
+
+class Cancelled(Exception):
+    def __init__(self, signum: int) -> None:
+        self.signum = signum
+        super().__init__(f"cancelled by signal {signum}")
+
+
+def _is_allowed_env(name: str) -> bool:
+    if name in _EXACT_FORWARDED:
+        return True
+    return any(name.startswith(prefix) for prefix in _FORWARDED_PREFIXES)
+
+
+def _is_secret_env(name: str) -> bool:
+    upper = name.upper()
+    return any(word in upper for word in _SECRET_WORDS)
+
+
+def forwarded(
+    environ: Mapping[str, str],
+    pass_env: Sequence[str],
+) -> tuple[dict[str, str], list[str]]:
+    explicit = frozenset(pass_env)
+    values: dict[str, str] = {}
+    held_back: list[str] = []
+    for name in sorted(environ):
+        value = environ[name]
+        if name in explicit:
+            values[name] = value
+            continue
+        if name in _EXCLUDED_CACHE_VARS:
+            continue
+        if not _is_allowed_env(name):
+            continue
+        if _is_secret_env(name):
+            held_back.append(name)
+            continue
+        values[name] = value
+    return values, held_back
+
+
+class _PathRewriter:
+    def __init__(self, needle: bytes, replacement: bytes) -> None:
+        self._needle = needle
+        self._replacement = replacement
+        self._tail = b""
+
+    def feed(self, chunk: bytes) -> bytes:
+        if not chunk:
+            return b""
+        if not self._needle or self._needle == self._replacement:
+            return chunk
+        data = self._tail + chunk
+        self._tail = b""
+        needle = self._needle
+        nlen = len(needle)
+        out: list[bytes] = []
+        pos = 0
+        while True:
+            idx = data.find(needle, pos)
+            if idx == -1:
+                break
+            out.append(data[pos:idx])
+            out.append(self._replacement)
+            pos = idx + nlen
+        rest = data[pos:]
+        max_k = min(len(rest), nlen - 1)
+        keep = 0
+        for k in range(max_k, 0, -1):
+            if rest.endswith(needle[:k]):
+                keep = k
+                break
+        if keep:
+            out.append(rest[:-keep])
+            self._tail = rest[-keep:]
+        else:
+            out.append(rest)
+        return b"".join(out)
+
+    def flush(self) -> bytes:
+        tail = self._tail
+        self._tail = b""
+        return tail
+
+
+def _write_bytes(stream: Any, data: bytes) -> None:
+    if not data:
+        return
+    buf = getattr(stream, "buffer", stream)
+    try:
+        fd = buf.fileno()
+    except (AttributeError, OSError, io.UnsupportedOperation):
+        buf.write(data)
+        buf.flush()
+        return
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        count = os.write(fd, view[written:])
+        if count <= 0:
+            raise BrokenPipeError("short write")
+        written += count
+
+
+def _collapse_stderr(raw: bytes) -> str:
+    text = raw.decode("utf-8", errors="replace").strip()
+    if not text:
+        return ""
+    return "; ".join(line.strip() for line in text.splitlines() if line.strip())
+
+
+def _terminate_proc(proc: subprocess.Popen[bytes], *, grace: float = 0.3) -> None:
+    if proc.stdin is not None:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=max(0.0, grace))
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+def _close_streams(proc: subprocess.Popen[bytes]) -> None:
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+def _service_prefix(machine: Machine, unit: str) -> tuple[str, ...]:
+    runtime_max = max(1, int(round(machine.max_minutes * 60)) + 15)
+    return (
+        "systemd-run",
+        "--user",
+        "--pipe",
+        "--wait",
+        "--collect",
+        "--quiet",
+        f"--unit={unit}",
+        "-p",
+        "TimeoutStopSec=10",
+        "-p",
+        "Nice=10",
+        "-p",
+        "CPUWeight=30",
+        "-p",
+        f"RuntimeMaxSec={runtime_max}",
+        "--",
+    )
+
+
+def _format_env_summary(passed: Mapping[str, str], held_back: Sequence[str]) -> str | None:
+    parts: list[str] = []
+    if passed:
+        parts.append(f"passing {', '.join(sorted(passed))}")
+    if held_back:
+        parts.append(f"held back: {', '.join(sorted(held_back))}")
+    return "; ".join(parts) if parts else None
+
+
+def run_on(
+    machine: Machine,
+    job: Job,
+    timing: Timing,
+    say: Callable[[str], None],
+) -> Outcome:
+    repo_slug, tree_slug = worktree.names(job.worktree)
+    try:
+        rel_cwd = job.cwd.resolve().relative_to(job.worktree.root.resolve()).as_posix()
+    except (OSError, ValueError):
+        return Outcome(
+            state="not started",
+            reason=f"working directory {job.cwd} is outside worktree {job.worktree.root}",
+        )
+    cwd_rel = "" if rel_cwd == "." else rel_cwd
+
+    try:
+        local_tc = helper.toolchain(
+            job.command.tool,
+            job.command.argv,
+            str(job.cwd),
+            os.environ,
+        )
+    except helper.NotStarted:
+        local_tc = None
+
+    fwd_env, held_back = forwarded(os.environ, job.repo.pass_env)
+
+    unit = f"build-forge-{tree_slug}-{os.urandom(4).hex()}"
+    service = _service_prefix(machine, unit)
+
+    cancelled: list[int | None] = [None]
+    previous_handlers: dict[int, Any] = {}
+    is_main = threading.current_thread() is threading.main_thread()
+
+    def _handle_signal(signum: int, _frame: Any) -> None:
+        already = cancelled[0] is not None
+        cancelled[0] = signum
+        if not already:
+            raise Cancelled(signum)
+
+    proc: subprocess.Popen[bytes] | None = None
+    stderr_buf = bytearray()
+    stderr_thread: threading.Thread | None = None
+
+    hb_cond = threading.Condition()
+    hb_state: dict[str, Any] = {
+        "stop": False,
+        "started_at": None,
+    }
+    hb_thread: threading.Thread | None = None
+    clean_exit = False
+
+    def _stop_heartbeat() -> None:
+        with hb_cond:
+            hb_state["stop"] = True
+            hb_cond.notify_all()
+
+    def _drain_stderr(stream: Any) -> None:
+        try:
+            while True:
+                chunk = stream.read(4096)
+                if not chunk:
+                    break
+                if len(stderr_buf) < 16384:
+                    stderr_buf.extend(chunk[: 16384 - len(stderr_buf)])
+        except OSError:
+            pass
+
+    def _stderr_detail(default: str) -> str:
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=0.5)
+        detail = _collapse_stderr(bytes(stderr_buf))
+        if detail:
+            return detail
+        if proc is not None and proc.poll() not in (None, 0):
+            return f"ssh exited with status {proc.returncode}"
+        return default
+
+    try:
+        if is_main:
+            for sig in _CANCEL_SIGNALS:
+                previous_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _handle_signal)
+
+        if cancelled[0] is not None:
+            raise Cancelled(cancelled[0])
+
+        def _on_spawn(spawned: subprocess.Popen[bytes]) -> None:
+            nonlocal proc
+            proc = spawned
+
+        try:
+            proc = machine_mod.open_helper(machine, "run", service=service, on_spawn=_on_spawn)
+        except OSError as exc:
+            return Outcome(state="not started", reason=str(exc))
+
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        stderr_thread = threading.Thread(target=_drain_stderr, args=(proc.stderr,), daemon=True)
+        stderr_thread.start()
+
+        channel = Channel(proc.stdout, proc.stdin)
+
+        run_msg = {
+            "type": "run",
+            "root": machine.root,
+            "repo": repo_slug,
+            "tree": tree_slug,
+            "slots": machine.slots,
+            "unit": unit,
+            "stop_wait": timing.stop_wait,
+            "min_free_bytes": int(round(machine.min_free_disk_gib * (1024**3))),
+            "fresh": job.fresh,
+            "silence": timing.silence,
+            "max_minutes": machine.max_minutes,
+            "part_paths": [part.path for part in job.snapshot.parts],
+        }
+        try:
+            channel.send_json(run_msg)
+        except (BrokenPipeError, OSError):
+            _terminate_proc(proc)
+            return Outcome(state="not started", reason=_stderr_detail("helper closed connection"))
+
+        def _heartbeat_loop() -> None:
+            next_hb = (
+                time.monotonic() + timing.heartbeat if timing.heartbeat > 0 else float("inf")
+            )
+            next_notice = float("inf")
+            notice_armed = False
+            while True:
+                now = time.monotonic()
+                with hb_cond:
+                    if hb_state["stop"]:
+                        return
+                    started_at = hb_state["started_at"]
+                    if started_at is not None and not notice_armed and timing.notice > 0:
+                        notice_armed = True
+                        next_notice = started_at + timing.notice
+                    wake_at = min(next_hb, next_notice)
+                    if wake_at == float("inf"):
+                        hb_cond.wait()
+                        continue
+                    wait_sec = wake_at - now
+                    if wait_sec > 0:
+                        hb_cond.wait(timeout=wait_sec)
+                        continue
+                now = time.monotonic()
+                if now >= next_hb:
+                    try:
+                        channel.send(b"H")
+                    except (BrokenPipeError, OSError):
+                        next_hb = float("inf")
+                    else:
+                        while next_hb <= now:
+                            next_hb += timing.heartbeat
+                if notice_armed and now >= next_notice:
+                    with hb_cond:
+                        if hb_state["stop"]:
+                            return
+                        started_at = hb_state["started_at"]
+                    if started_at is not None:
+                        minutes = round((now - started_at) / 60)
+                        say(f'still running on "{machine.name}" ({minutes} min)')
+                    while next_notice <= now:
+                        next_notice += timing.notice
+
+        hb_thread = threading.Thread(target=_heartbeat_loop, daemon=True)
+        hb_thread.start()
+
+        def _finish_refused(reason: str, *, t_sec: float = 0.0) -> Outcome:
+            nonlocal clean_exit
+            _stop_heartbeat()
+            if hb_thread is not None:
+                hb_thread.join(timeout=1.0)
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+            else:
+                clean_exit = True
+            return Outcome(
+                state="not started",
+                reason=reason or "refused",
+                transfer_sec=t_sec,
+            )
+
+        # Wait for ready / refused
+        ready_msg: dict[str, Any] | None = None
+        while True:
+            frame = channel.receive()
+            if frame is None:
+                _terminate_proc(proc)
+                return Outcome(
+                    state="not started",
+                    reason=_stderr_detail("helper closed connection before ready"),
+                )
+            kind, payload = frame
+            if kind != b"J":
+                continue
+            try:
+                msg = json.loads(payload.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError) as exc:
+                return Outcome(state="not started", reason=f"invalid helper message: {exc}")
+            if not isinstance(msg, dict):
+                continue
+            mtype = msg.get("type")
+            if mtype == "refused":
+                return _finish_refused(str(msg.get("reason") or "refused"))
+            if mtype == "ready":
+                ready_msg = msg
+                break
+
+        remote_tree_dir = str(ready_msg.get("tree_dir") or "")
+        bares = ready_msg.get("bares")
+        if not isinstance(bares, dict):
+            return Outcome(state="not started", reason="helper did not return bare repository paths")
+
+        # Push snapshot parts within timing.transfer budget
+        transfer_start = time.monotonic()
+        transfer_deadline = transfer_start + max(0.0, timing.transfer)
+        for part in job.snapshot.parts:
+            remaining = transfer_deadline - time.monotonic()
+            if remaining <= 0:
+                return Outcome(
+                    state="not started",
+                    reason=f"transfer exceeded {timing.transfer:g} s",
+                    transfer_sec=time.monotonic() - transfer_start,
+                )
+            bare_path = bares.get(part.path)
+            if not isinstance(bare_path, str) or not bare_path:
+                return Outcome(
+                    state="not started",
+                    reason=f"missing bare repository path for part {part.path!r}",
+                    transfer_sec=time.monotonic() - transfer_start,
+                )
+            url = f"{machine.ssh}:{bare_path}"
+            try:
+                snapshot.push(
+                    part,
+                    job.store,
+                    url,
+                    tree_slug,
+                    ssh=machine_mod.SSH,
+                    timeout=remaining,
+                )
+            except GitError as exc:
+                return Outcome(
+                    state="not started",
+                    reason=f"push failed: {exc}",
+                    transfer_sec=time.monotonic() - transfer_start,
+                )
+        transfer_sec = time.monotonic() - transfer_start
+
+        summary = _format_env_summary(fwd_env, held_back)
+        if summary is not None:
+            say(summary)
+
+        go_msg = {
+            "type": "go",
+            "parts": [
+                {"path": part.path, "commit": part.commit, "head": part.head}
+                for part in job.snapshot.parts
+            ],
+            "absent": list(job.snapshot.absent),
+            "cwd_rel": cwd_rel,
+            "tool": job.command.tool,
+            "argv": list(job.command.argv),
+            "program": job.command.program,
+            "env": fwd_env,
+            "machine_env": dict(machine.env),
+            "keep": list(job.repo.keep),
+            "before": list(job.repo.before),
+            "reports": list(job.repo.reports),
+            "local_toolchain": local_tc,
+            "source": str(job.worktree.root),
+        }
+        try:
+            channel.send_json(go_msg)
+        except (BrokenPipeError, OSError):
+            _terminate_proc(proc)
+            return Outcome(
+                state="not started",
+                reason=_stderr_detail("helper closed connection before go"),
+                transfer_sec=transfer_sec,
+            )
+
+        try:
+            sys.stdout.flush()
+        except OSError:
+            pass
+        try:
+            sys.stderr.flush()
+        except OSError:
+            pass
+
+        needle = remote_tree_dir.encode("utf-8", errors="surrogateescape")
+        replacement = str(job.worktree.root).encode("utf-8", errors="surrogateescape")
+        out_rewriter = _PathRewriter(needle, replacement)
+        err_rewriter = _PathRewriter(needle, replacement)
+
+        started = False
+        run_start = 0.0
+        run_sec = 0.0
+        exit_code: int | None = None
+        timeout_reason: str | None = None
+
+        def _flush_rewriters() -> None:
+            out_tail = out_rewriter.flush()
+            if out_tail:
+                try:
+                    _write_bytes(sys.stdout, out_tail)
+                except BrokenPipeError as exc:
+                    raise Cancelled(signal.SIGPIPE) from exc
+            err_tail = err_rewriter.flush()
+            if err_tail:
+                try:
+                    _write_bytes(sys.stderr, err_tail)
+                except BrokenPipeError:
+                    pass
+
+        while True:
+            frame = channel.receive()
+            if frame is None:
+                _flush_rewriters()
+                if exit_code is not None:
+                    return Outcome(
+                        state="finished",
+                        code=exit_code,
+                        transfer_sec=transfer_sec,
+                        run_sec=run_sec,
+                    )
+                if not started:
+                    _terminate_proc(proc)
+                    return Outcome(
+                        state="not started",
+                        reason=_stderr_detail("helper closed connection before start"),
+                        transfer_sec=transfer_sec,
+                    )
+                _terminate_proc(proc)
+                return Outcome(
+                    state="lost",
+                    code=75,
+                    reason=_stderr_detail("connection lost"),
+                    transfer_sec=transfer_sec,
+                    run_sec=time.monotonic() - run_start,
+                )
+
+            kind, payload = frame
+            if kind == b"O":
+                chunk = out_rewriter.feed(payload)
+                if chunk:
+                    try:
+                        _write_bytes(sys.stdout, chunk)
+                    except BrokenPipeError as exc:
+                        raise Cancelled(signal.SIGPIPE) from exc
+                continue
+            if kind == b"E":
+                chunk = err_rewriter.feed(payload)
+                if chunk:
+                    try:
+                        _write_bytes(sys.stderr, chunk)
+                    except BrokenPipeError:
+                        pass
+                continue
+            if kind == b"T":
+                continue
+            if kind != b"J":
+                continue
+
+            try:
+                msg = json.loads(payload.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if not isinstance(msg, dict):
+                continue
+            mtype = msg.get("type")
+            if mtype == "refused" and not started:
+                return _finish_refused(
+                    str(msg.get("reason") or "refused"),
+                    t_sec=transfer_sec,
+                )
+            if mtype == "started":
+                if not started:
+                    started = True
+                    run_start = time.monotonic()
+                    with hb_cond:
+                        hb_state["started_at"] = run_start
+                        hb_cond.notify_all()
+                    say(f'running on "{machine.name}"')
+                continue
+            if mtype == "exit":
+                _flush_rewriters()
+                exit_code = int(msg.get("code", 1))
+                run_sec = time.monotonic() - run_start if started else 0.0
+                continue
+            if mtype == "timeout":
+                _flush_rewriters()
+                timeout_reason = str(
+                    msg.get("reason") or f"exceeded max_minutes ({machine.max_minutes:g})"
+                )
+                run_sec = time.monotonic() - run_start if started else 0.0
+                continue
+            if mtype == "reports":
+                continue
+            if mtype == "end":
+                _flush_rewriters()
+                _stop_heartbeat()
+                if hb_thread is not None:
+                    hb_thread.join(timeout=1.0)
+                try:
+                    channel.send_json({"type": "done"})
+                except (BrokenPipeError, OSError):
+                    pass
+                try:
+                    proc.wait(timeout=max(5.0, timing.stop_wait))
+                except subprocess.TimeoutExpired:
+                    _terminate_proc(proc)
+                clean_exit = True
+                if exit_code is not None:
+                    return Outcome(
+                        state="finished",
+                        code=exit_code,
+                        transfer_sec=transfer_sec,
+                        run_sec=run_sec,
+                    )
+                if timeout_reason is not None:
+                    return Outcome(
+                        state="lost",
+                        code=75,
+                        reason=timeout_reason,
+                        transfer_sec=transfer_sec,
+                        run_sec=run_sec,
+                    )
+                return Outcome(
+                    state="lost" if started else "not started",
+                    code=75,
+                    reason="helper ended without exit status",
+                    transfer_sec=transfer_sec,
+                    run_sec=time.monotonic() - run_start if started else 0.0,
+                )
+    finally:
+        _stop_heartbeat()
+        if hb_thread is not None:
+            hb_thread.join(timeout=0.1)
+            if hb_thread.is_alive() and proc is not None:
+                _terminate_proc(proc, grace=0.2)
+                hb_thread.join(timeout=1.0)
+        if proc is not None:
+            if not clean_exit:
+                _terminate_proc(proc, grace=0.3)
+            _close_streams(proc)
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=0.5)
+        if is_main:
+            for sig, handler in previous_handlers.items():
+                signal.signal(sig, handler)

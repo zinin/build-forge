@@ -1,0 +1,497 @@
+from __future__ import annotations
+
+import io
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest import mock
+
+from remote_run import commands, config, helper, machine, session, snapshot, worktree
+from remote_run.config import Machine
+from tests.remote_fakes import FAST, Sandbox, user_systemd_works
+
+
+class SessionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.box = Sandbox()
+        self.addCleanup(self.box.close)
+        self.box.config()
+        self._active_box = self.box
+        self._active_how: object = None
+
+    def on(
+        self,
+        *cmd: str,
+        cwd: Path | None = None,
+        env: dict[str, str] | None = None,
+        timing=FAST,
+        extra_opts: tuple[str, ...] = (),
+    ) -> subprocess.CompletedProcess[str]:
+        argv = cmd or ("./gradlew", "build")
+        return self.box.run(
+            "--on",
+            "laptop",
+            *extra_opts,
+            "--",
+            *argv,
+            cwd=cwd,
+            env=env or {},
+            timing=timing,
+        )
+
+    # --- Helpers for test_nothing_before_the_start_is_a_result ---
+
+    def _fresh_box(self) -> Sandbox:
+        box = Sandbox()
+        self.addCleanup(box.close)
+        box.config()
+        self.box = box
+        return box
+
+    def failing_before(self) -> subprocess.CompletedProcess[str]:
+        box = self._fresh_box()
+        box.config(repo={"before": ["false"]})
+        return box.run("--on", "laptop", "--", "./gradlew", "build")
+
+    def jdk_17_there_25_here(self) -> subprocess.CompletedProcess[str]:
+        box = self._fresh_box()
+        (box.here / "java-version").write_text('openjdk version "25.0.1"\n', encoding="utf-8")
+        (box.there / "java-version").write_text('openjdk version "17.0.12"\n', encoding="utf-8")
+        return box.run("--on", "laptop", "--", "./gradlew", "build")
+
+    def no_java_there(self) -> subprocess.CompletedProcess[str]:
+        box = self._fresh_box()
+        (box.there / "bin" / "java").unlink()
+        clean_bin = box.there / "no-java-bin"
+        clean_bin.mkdir(parents=True, exist_ok=True)
+        for name in ("python3", "git", "sh", "systemd-run", "systemctl"):
+            src = (
+                box.there / "bin" / name
+                if (box.there / "bin" / name).exists()
+                else Path(shutil.which(name) or f"/usr/bin/{name}")
+            )
+            if src.exists():
+                (clean_bin / name).symlink_to(src)
+        box.config(machine={"env": {"PATH": str(clean_bin)}})
+        return box.run("--on", "laptop", "--", "./gradlew", "build")
+
+    def cargo_1_90_there(self) -> subprocess.CompletedProcess[str]:
+        box = self._fresh_box()
+        (box.here / "cargo-version").write_text("cargo 1.93.1\n", encoding="utf-8")
+        (box.there / "cargo-version").write_text("cargo 1.90.0\n", encoding="utf-8")
+        return box.run("--on", "laptop", "--", "cargo", "test")
+
+    # --- Helpers for test_nothing_is_left_there ---
+
+    def start_and_break(
+        self,
+        how: object,
+        *,
+        real_systemd: bool = False,
+    ) -> subprocess.Popen[str]:
+        box = Sandbox(real_systemd=real_systemd)
+        self.addCleanup(box.close)
+        box.config()
+        box.write("slow", "60")
+        box.write("orphan", "")
+        self.box = box
+        self._active_box = box
+        self._active_how = how
+
+        stdout_pipe = how == "close stdout"
+        proc = box.start(
+            "--on",
+            "laptop",
+            "--",
+            "./gradlew",
+            "build",
+            stdout_pipe=stdout_pipe,
+        )
+        box.wait_for(lambda: box.started() and len(box.sleepers()) >= 2)
+
+        if isinstance(how, signal.Signals):
+            proc.send_signal(how)
+        elif how == "cut":
+            box.cut()
+        elif how == "freeze":
+            box.freeze()
+        elif how == "close stdout":
+            assert proc.stdout is not None
+            proc.stdout.close()
+        else:
+            raise AssertionError(f"unknown break mode: {how!r}")
+        return proc
+
+    def finish(self, p: subprocess.Popen[str]) -> subprocess.CompletedProcess[str]:
+        if self._active_how == "freeze":
+            self._active_box.cut()
+        return self._active_box.finish(p)
+
+    # --- 8 prescribed tests from the Task 7 brief ---
+
+    def test_output_code_and_paths_look_local(self) -> None:
+        self.box.write("exit-code", "3")
+        self.box.write("app/x", "")
+        r = self.box.run("--on", "laptop", "--", "../gradlew", "build", cwd=self.box.repo / "app")
+        self.assertEqual((r.returncode, r.stderr.splitlines()[-1]), (3, "remote-run: exit 3"))
+        self.assertIn(f"args: build --no-daemon\ncwd: {self.box.repo}/app\n", r.stdout)
+        self.assertIn("note\n", r.stderr)
+        self.assertNotIn("note", r.stdout)
+        self.assertEqual(r.stderr.count('remote-run: running on "laptop"'), 1)
+        self.assertEqual(self.box.calls(), [f"{self.box.tree()}/app"])
+
+    def test_environment(self) -> None:
+        self.box.write("print-env", "")
+        self.box.config(repo={"pass_env": ["APP_TOKEN"]}, machine={"env": {"TZ": "UTC"}})
+        r = self.on(
+            env={
+                "TZ": "Asia/Tokyo",
+                "ORG_GRADLE_PROJECT_a": "1",
+                "ORG_GRADLE_PROJECT_repoPassword": "p",
+                "CARGO_HOME": "/c",
+                "RUSTROVER_VM_OPTIONS": "r",
+                "APP_TOKEN": "t",
+                "OTHER": "o",
+            }
+        )
+        for line in ("TZ=UTC", "ORG_GRADLE_PROJECT_a=1", "APP_TOKEN=t"):
+            self.assertIn(line + "\n", r.stdout)
+        for name in ("repoPassword", "CARGO_HOME", "RUSTROVER", "OTHER"):
+            self.assertNotIn(name, r.stdout)
+        self.assertRegex(
+            r.stderr,
+            r"passing .*ORG_GRADLE_PROJECT_a.*held back: .*ORG_GRADLE_PROJECT_repoPassword",
+        )
+        self.assertIn("RUSTUP_AUTO_INSTALL=0\n", r.stdout)
+
+    def test_service_limits(self) -> None:
+        self.on()
+        for limit in ("TimeoutStopSec=10", "Nice=10", "CPUWeight=30", "RuntimeMaxSec=3615"):
+            self.assertIn(limit, self.box.service_args())
+
+    def test_nothing_before_the_start_is_a_result(self) -> None:
+        for prepare, word in (
+            (self.failing_before, "before"),
+            (self.jdk_17_there_25_here, "JDK 17"),
+            (self.no_java_there, "java"),
+            (self.cargo_1_90_there, "cargo 1.90"),
+        ):
+            with self.subTest(word=word):
+                r = prepare()
+                self.assertEqual((r.returncode, self.box.calls()), (75, []))
+                self.assertRegex(r.stderr, f'"laptop" did not start: .*{word}')
+
+    def test_nothing_is_left_there(self) -> None:
+        for how, code in (
+            (signal.SIGTERM, 143),
+            (signal.SIGKILL, -9),
+            ("cut", 75),
+            ("freeze", 75),
+            ("close stdout", 141),
+        ):
+            with self.subTest(how=how):
+                p = self.start_and_break(how)
+                self.box.wait_for(lambda: not self.box.sleepers())
+                result = self.finish(p)
+                self.assertEqual(result.returncode, code)
+                if code != -9:
+                    self.assertEqual(result.stderr.splitlines()[-1], f"remote-run: exit {code}")
+
+    def test_time_limit(self) -> None:
+        self.box.config(machine={"max_minutes": 0.02})
+        self.box.write("slow", "60")
+        r = self.on()
+        self.assertEqual(r.returncode, 75)
+        self.assertIn("max_minutes", r.stderr)
+        self.box.wait_for(lambda: not self.box.sleepers())
+
+    def test_long_silence_prints_a_line(self) -> None:
+        self.box.write("slow", "1")
+        self.assertIn(
+            'remote-run: still running on "laptop"',
+            self.on(timing=replace(FAST, notice=0.3)).stderr,
+        )
+
+    @unittest.skipUnless(user_systemd_works(), "needs a systemd user manager")
+    def test_real_systemd_kills_what_left_the_session(self) -> None:
+        p = self.start_and_break(signal.SIGKILL, real_systemd=True)
+        self.box.wait_for(lambda: not self.box.sleepers())
+        self.assertEqual(self.finish(p).returncode, -9)
+
+    # --- Additional edge-case & unit tests ---
+
+    def test_forwarded_filters_groups_caches_and_secrets(self) -> None:
+        env = {
+            "JAVA_HOME": "/jdk",
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "TZ": "UTC",
+            "GRADLE_OPTS": "-Xmx2g",
+            "JAVA_TOOL_OPTIONS": "-Dfile.encoding=UTF-8",
+            "ORG_GRADLE_PROJECT_ok": "1",
+            "ORG_GRADLE_PROJECT_api_key": "k",
+            "CARGO_INCREMENTAL": "1",
+            "CARGO_REGISTRIES_CRATES_IO_TOKEN": "tok",
+            "CARGO_HOME": "/cargo",
+            "CARGO_TARGET_DIR": "/target",
+            "CARGO_BUILD_TARGET_DIR": "/btarget",
+            "CARGO_INSTALL_ROOT": "/iroot",
+            "RUSTUP_HOME": "/rustup",
+            "RUST_BACKTRACE": "1",
+            "RUSTC_WRAPPER": "sccache",
+            "RUSTDOCFLAGS": "-D warnings",
+            "RUSTFLAGS": "-C target-cpu=native",
+            "RUSTUP_TOOLCHAIN": "nightly",
+            "RUSTROVER_VM_OPTIONS": "nope",
+            "RUST_PRIVATE_KEY": "priv",
+            "RUST_SECRET_FLAG": "sec",
+            "CARGO_MY_CREDENTIAL": "cred",
+            "ORG_GRADLE_PROJECT_dbPassword": "pw",
+            "EXPLICIT_SECRET": "allowed",
+            "UNRELATED": "drop",
+        }
+        values, held = session.forwarded(env, ["EXPLICIT_SECRET", "MISSING_VAR"])
+        self.assertEqual(
+            set(values),
+            {
+                "JAVA_HOME",
+                "LANG",
+                "LC_ALL",
+                "TZ",
+                "GRADLE_OPTS",
+                "JAVA_TOOL_OPTIONS",
+                "ORG_GRADLE_PROJECT_ok",
+                "CARGO_INCREMENTAL",
+                "RUST_BACKTRACE",
+                "RUSTC_WRAPPER",
+                "RUSTDOCFLAGS",
+                "RUSTFLAGS",
+                "RUSTUP_TOOLCHAIN",
+                "EXPLICIT_SECRET",
+            },
+        )
+        self.assertEqual(
+            set(held),
+            {
+                "ORG_GRADLE_PROJECT_api_key",
+                "CARGO_REGISTRIES_CRATES_IO_TOKEN",
+                "RUST_PRIVATE_KEY",
+                "RUST_SECRET_FLAG",
+                "CARGO_MY_CREDENTIAL",
+                "ORG_GRADLE_PROJECT_dbPassword",
+            },
+        )
+
+    def test_path_rewriter_across_chunk_boundaries(self) -> None:
+        needle = b"/remote/cache/tree"
+        replacement = b"/remote/cache/tree/local"
+        rewriter = session._PathRewriter(needle, replacement)
+        sample = b"a /remote/cache/tree/app and /remote/cache/trX and /remote/cache/tree"
+        out_parts = [rewriter.feed(sample[i : i + 1]) for i in range(len(sample))]
+        out_parts.append(rewriter.flush())
+        self.assertEqual(
+            b"".join(out_parts),
+            b"a /remote/cache/tree/local/app and /remote/cache/trX and /remote/cache/tree/local",
+        )
+
+        # Partial trailing prefix at EOF is flushed unchanged
+        rewriter2 = session._PathRewriter(b"/abc/def", b"/x")
+        self.assertEqual(rewriter2.feed(b"hi /abc/d"), b"hi ")
+        self.assertEqual(rewriter2.flush(), b"/abc/d")
+
+    def test_toolchain_version_parsing_and_missing_binaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            java_script = bin_dir / "java"
+            cargo_script = bin_dir / "cargo"
+
+            for out_line, expected in (
+                ('java version "1.8.0_422"', "JDK 8"),
+                ('openjdk version "17.0.12" 2024-07-16', "JDK 17"),
+                ('openjdk version "25.0.1"', "JDK 25"),
+                ("unparseable banner", None),
+            ):
+                java_script.write_text(
+                    f"#!/bin/sh\necho {out_line!r} >&2\n", encoding="utf-8"
+                )
+                java_script.chmod(0o755)
+                self.assertEqual(
+                    helper.toolchain("gradle", ["./gradlew", "build"], tmp, {"JAVA_HOME": tmp}),
+                    expected,
+                )
+
+            with self.assertRaisesRegex(helper.NotStarted, "java"):
+                helper.toolchain("gradle", ["./gradlew", "build"], tmp, {"JAVA_HOME": tmp + "/missing"})
+            with self.assertRaisesRegex(helper.NotStarted, "java"):
+                helper.toolchain("gradle", ["./gradlew", "build"], tmp, {"PATH": "/nonexistent"})
+
+            for out_line, expected in (
+                ("cargo 1.93.1 (e513958 2025-12-01)", "cargo 1.93.1"),
+                ("cargo 1.90.0-nightly (abc)", "cargo 1.90.0-nightly"),
+                ("not cargo", None),
+            ):
+                cargo_script.write_text(f"#!/bin/sh\necho {out_line!r}\n", encoding="utf-8")
+                cargo_script.chmod(0o755)
+                self.assertEqual(
+                    helper.toolchain("cargo", ["cargo", "+nightly", "test"], tmp, {"PATH": str(bin_dir)}),
+                    expected,
+                )
+
+            with self.assertRaisesRegex(helper.NotStarted, "cargo"):
+                helper.toolchain("cargo", ["cargo", "test"], tmp, {"PATH": "/nonexistent"})
+
+    def test_fresh_wipes_remote_tree_and_normal_run_keeps_cache(self) -> None:
+        r1 = self.on()
+        self.assertEqual(r1.returncode, 0)
+        cache_file = self.box.tree() / "build" / "cache"
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text("warm", encoding="utf-8")
+
+        r2 = self.on()
+        self.assertEqual(r2.returncode, 0)
+        self.assertTrue(cache_file.exists())
+
+        r3 = self.on(extra_opts=("--fresh",))
+        self.assertEqual(r3.returncode, 0)
+        self.assertFalse(cache_file.exists())
+
+    def test_orphan_does_not_hang_normal_exit_and_is_cleaned_up(self) -> None:
+        self.box.write("orphan", "")
+        started = time.monotonic()
+        r = self.on()
+        elapsed = time.monotonic() - started
+        self.assertEqual(r.returncode, 0)
+        self.assertLess(elapsed, 10.0)
+        self.box.wait_for(lambda: not self.box.sleepers())
+        meta = self.box.tree().with_suffix(".json")
+        self.assertTrue(meta.exists())
+
+    def test_absolute_gradlew_path_runs_remotely_and_no_daemon_not_duplicated(self) -> None:
+        r = self.on(str(self.box.repo / "gradlew"), "build", "--no-daemon")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("args: build --no-daemon\n", r.stdout)
+        self.assertEqual(r.stdout.count("--no-daemon"), 1)
+        self.assertEqual(self.box.calls(), [str(self.box.tree())])
+
+    def test_cli_on_option_validation(self) -> None:
+        for args, expected in (
+            (("--on",), 2),
+            (("--on", "--", "./gradlew", "build"), 2),
+            (("--on", "nobody", "--", "./gradlew", "build"), 2),
+            (("--here", "--on", "laptop", "--", "./gradlew", "build"), 2),
+        ):
+            with self.subTest(args=args):
+                r = self.box.run(*args)
+                self.assertEqual(r.returncode, expected)
+                self.assertEqual(r.stderr.splitlines()[-1], f"remote-run: exit {expected}")
+
+        self.box.config(repo={"path": str(self.box.here / "other-repo")})
+        r = self.on()
+        self.assertEqual(r.returncode, 75)
+        self.assertIn('"laptop" did not start:', r.stderr)
+
+    def test_transfer_timeout_returns_not_started(self) -> None:
+        r = self.on(timing=replace(FAST, transfer=0.0))
+        self.assertEqual(r.returncode, 75)
+        self.assertIn('"laptop" did not start:', r.stderr)
+        self.assertEqual(self.box.calls(), [])
+
+    def test_missing_local_java_still_runs_when_remote_java_is_present(self) -> None:
+        (self.box.here / "bin" / "java").unlink()
+        clean_local = self.box.here / "no-java-local"
+        clean_local.mkdir(parents=True, exist_ok=True)
+        for name in ("python3", "git", "ssh", "sh"):
+            src = (
+                self.box.here / "bin" / name
+                if (self.box.here / "bin" / name).exists()
+                else Path(shutil.which(name) or f"/usr/bin/{name}")
+            )
+            if src.exists():
+                (clean_local / name).symlink_to(src)
+        r = self.on(env={"PATH": str(clean_local)})
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(self.box.calls(), [str(self.box.tree())])
+
+    def test_open_helper_large_payload_does_not_deadlock_probe_all(self) -> None:
+        with self.box.path_env():
+            silent = Machine(name="silent", ssh="silent.example", root=str(self.box.there / "cache"))
+            big_helper = (Path(helper.__file__).read_bytes()) + (b"\n# " + b"x" * 130_000)
+            orig_read_bytes = Path.read_bytes
+
+            def _fake_read_bytes(p: Path) -> bytes:
+                if p.name == "helper.py":
+                    return big_helper
+                return orig_read_bytes(p)
+
+            started = time.monotonic()
+            with mock.patch.object(Path, "read_bytes", _fake_read_bytes):
+                (res,) = machine.probe_all([silent], timeout=0.5)
+            self.assertLess(time.monotonic() - started, 2.0)
+            self.assertIn("no answer", res.error or "")
+
+    def test_missing_remote_java_home_refuses_before_start(self) -> None:
+        self.box.config(machine={"env": {"JAVA_HOME": str(self.box.there / "missing-jdk")}})
+        r = self.on()
+        self.assertEqual((r.returncode, self.box.calls()), (75, []))
+        self.assertRegex(r.stderr, r'"laptop" did not start: .*java')
+
+    def test_disconnect_after_exit_still_returns_finished(self) -> None:
+        with self.box.path_env():
+            cfg = config.load()
+            assert cfg is not None
+            wt = worktree.find(self.box.repo)
+            assert wt is not None
+            repo = cfg.repo_for(wt)
+            assert repo is not None
+            cmd = commands.resolve(["./gradlew", "build"], self.box.repo, wt.root)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                snap = snapshot.take(wt, Path(tmp))
+                job = session.Job(wt, repo, cmd, self.box.repo, snap, Path(tmp), False)
+
+                # Build a fake helper reply stream that sends ready, started, exit(7), then EOF
+                out_buf = io.BytesIO()
+                writer = helper.Channel(io.BytesIO(), out_buf)
+                writer.send_json({"type": "ready", "tree_dir": "/remote/tree", "bares": {"": "/remote/root.git"}})
+                writer.send_json({"type": "started"})
+                writer.send_json({"type": "exit", "code": 7})
+                out_buf.seek(0)
+
+                class _FakeProc:
+                    def __init__(self) -> None:
+                        self.stdin = io.BytesIO()
+                        self.stdout = out_buf
+                        self.stderr = io.BytesIO()
+                        self.returncode: int | None = 0
+
+                    def poll(self) -> int | None:
+                        return self.returncode
+
+                    def terminate(self) -> None:
+                        pass
+
+                    def kill(self) -> None:
+                        pass
+
+                    def wait(self, timeout: float | None = None) -> int:
+                        return 0
+
+                said: list[str] = []
+                with (
+                    mock.patch.object(machine, "open_helper", return_value=_FakeProc()),
+                    mock.patch.object(snapshot, "push"),
+                ):
+                    outcome = session.run_on(cfg.machines[0], job, FAST, said.append)
+                self.assertEqual(outcome.state, "finished")
+                self.assertEqual(outcome.code, 7)
+                self.assertIn('running on "laptop"', said)
+
+
+if __name__ == "__main__":
+    unittest.main()
