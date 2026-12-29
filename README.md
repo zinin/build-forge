@@ -237,7 +237,7 @@ and asks the agent to re-run them through `remote-run`.
   - **Local machine:** Linux, Python 3.11+ (`tomllib`), `git` 2.41+, and OpenSSH (`ssh`).
     (Outside Linux or on Python older than 3.11, remote offloading is disabled and
     `remote-run` falls back locally; the rest of the plugin still runs on Python 3.9+.)
-  - **Remote machine:** Linux, Python 3.9+, `git` 2.41+, `tar`, and a `systemd` user
+  - **Remote machine:** Linux, Python 3.9+, `git` 2.41+, and a `systemd` user
     manager (`systemd-run --user`) so cancelled or disconnected runs leave no lingering
     processes. Nothing from this repository needs to be installed on the remote machine.
 - **Configuration:** `~/.config/build-forge/remote.toml`. When this file is absent, the
@@ -263,8 +263,9 @@ and asks the agent to re-run them through `remote-run`.
   locks live inside that machine's `root` directory (stale worktrees are also pruned
   automatically after 7 days or when disk space drops below `min_free_disk_gib`). To remove
   everything `remote-run` stored on the remote machine, delete its `root` directory (for
-  example `rm -rf ~/.cache/build-forge/remote`). Shared `~/.gradle` and `~/.cargo` caches
-  are never touched by `remote-run`.
+  example `rm -rf ~/.cache/build-forge/remote`). Deleting `root` leaves shared `~/.gradle`
+  and `~/.cargo` caches intact, and `remote-run` never deletes or cleans them (remote
+  builds still use those caches).
 - **Claude Code personal settings:** merge the following into `~/.claude/settings.json`
   (replacing `laptop.example` with your machine's SSH host or alias) so Claude Code can
   invoke `remote-run` without per-call prompts and auto mode recognizes your own machine:
