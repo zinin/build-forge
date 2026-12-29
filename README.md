@@ -224,9 +224,9 @@ settings (the background-build polling protocol relies on Claude Code ≥ 2.1.21
 `remote-run -- <build command>` (shipped in `bin/remote-run`, placed on `PATH` by Claude
 Code and Antigravity) offloads heavy Gradle or Cargo commands over SSH to whichever of your own machines
 has room for them. By default the first heavy run stays on the local machine and
-concurrent heavy runs go to the first configured machine that fits (reachable over SSH,
-free slot, load below limit, enough free memory and disk, not on battery, and matching
-`JAVA_HOME` when set). If no remote machine fits, the build runs locally instead. Output
+concurrent heavy runs go to the first configured machine that fits (takes this repository,
+reachable over SSH, free slot, load below limit, enough free memory and disk, not on battery,
+and matching `JAVA_HOME` when set). If no remote machine fits, the build runs locally instead. Output
 streams live with remote paths rewritten to local paths, configured report directories are
 copied back on both success and failure, and exit code `75` reports a missing result
 (lost connection, timeout, or `--on` target unavailable) that is safe to retry. In Claude
@@ -248,7 +248,10 @@ intercepts direct heavy build calls and asks the agent to re-run them through `r
   do not read `~/.profile`, so tools installed under `~/.cargo/bin` need an explicit
   absolute `PATH` in `[[machine]].env` (for example
   `PATH = "/home/user/.cargo/bin:/usr/bin:/bin"`); `~` in `[[machine]].env` is expanded
-  only in `JAVA_HOME`.
+  only in `JAVA_HOME`. A machine takes every configured repository unless `repos` in its
+  `[[machine]]` table lists the ones it may take (the same paths as in `[[repo]].path`): use
+  it when a machine lacks the JDK, Docker, or memory that another project needs. `--on` does
+  not override that list.
 - **What is sent and where:** `remote-run` snapshots the current git worktree and its
   initialized submodules — tracked files, untracked non-ignored files, and any ignored
   files already in the index, excluding ignored files outside the index — without modifying

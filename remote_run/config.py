@@ -36,6 +36,7 @@ _MACHINE_KEYS = frozenset(
         "min_free_disk_gib",
         "max_minutes",
         "env",
+        "repos",
     }
 )
 _REPO_KEYS = frozenset(
@@ -87,10 +88,14 @@ class Machine:
     min_free_disk_gib: float = 0.0
     max_minutes: float = 60.0
     env: Mapping[str, str] = field(default_factory=_empty_env)
+    repos: tuple[Path, ...] | None = None  # None: takes every configured repository
 
     def __post_init__(self) -> None:
         if not isinstance(self.env, MappingProxyType):
             object.__setattr__(self, "env", MappingProxyType(dict(self.env)))
+
+    def takes(self, repo: Repo) -> bool:
+        return self.repos is None or repo.path in self.repos
 
 
 @dataclass(frozen=True)
@@ -240,6 +245,21 @@ def _parse_env(value: object, key: str) -> Mapping[str, str]:
     return MappingProxyType(parsed)
 
 
+def _parse_machine_repos(value: object, key: str) -> tuple[Path, ...]:
+    paths = tuple(_parse_local_path(item, key) for item in _require_str_tuple(value, key))
+    if not paths:
+        raise ConfigError(f"{key}: name at least one repository, or drop the key to take all of them")
+    return paths
+
+
+def _check_machine_repos(machines: tuple[Machine, ...], repos: tuple[Repo, ...]) -> None:
+    known = {repo.path for repo in repos}
+    for idx, machine in enumerate(machines):
+        for path in machine.repos or ():
+            if path not in known:
+                raise ConfigError(f"machine[{idx}].repos: no [[repo]] has the path {str(path)!r}")
+
+
 def _parse_local(raw: object) -> Local:
     if not isinstance(raw, dict):
         raise ConfigError("local: expected a table")
@@ -333,6 +353,7 @@ def _parse_machines(raw: object) -> tuple[Machine, ...]:
             else 60.0
         )
         env = _parse_env(entry["env"], f"{prefix}.env") if "env" in entry else _EMPTY_ENV
+        repos = _parse_machine_repos(entry["repos"], f"{prefix}.repos") if "repos" in entry else None
         machines.append(
             Machine(
                 name=name,
@@ -344,6 +365,7 @@ def _parse_machines(raw: object) -> tuple[Machine, ...]:
                 min_free_disk_gib=min_free_disk_gib,
                 max_minutes=max_minutes,
                 env=env,
+                repos=repos,
             )
         )
     return tuple(machines)
@@ -447,4 +469,5 @@ def load(path: Path | None = None) -> Config | None:
     local = _parse_local(data["local"]) if "local" in data else Local()
     machines = _parse_machines(data["machine"]) if "machine" in data else ()
     repos = _parse_repos(data["repo"]) if "repo" in data else ()
+    _check_machine_repos(machines, repos)
     return Config(local=local, machines=machines, repos=repos)

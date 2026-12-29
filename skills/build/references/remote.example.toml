@@ -13,6 +13,7 @@ min_free_memory_gib = 16
 min_free_disk_gib = 100
 max_minutes = 60
 env = {}  # systemd user services do not read ~/.profile; set an absolute PATH if tools live in ~/.cargo/bin (e.g. PATH = "/home/user/.cargo/bin:/usr/bin:/bin") — ~ is expanded only in JAVA_HOME
+# repos = ["/path/to/rust-project"]  # take only these [[repo]] paths, e.g. on a machine without a JDK; omit to take all of them
 
 [[repo]]
 path = "/path/to/jvm-project"
