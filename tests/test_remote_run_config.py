@@ -301,6 +301,47 @@ class ConfigTests(unittest.TestCase):
         assert loaded is not None
         self.assertEqual(loaded.repos[0].reports, ("build/reports", "**/build/reports/", "./sub/out"))
 
+    def test_machine_ssh_destination_validation(self) -> None:
+        invalid_ssh = (
+            "ssh://user@host:2222",
+            "2001:db8::1",
+            "[2001:db8::1]",
+            "[laptop]",
+            "foo/bar",
+            "foo\\bar",
+            "user@",
+            "@host",
+            "a@b@c",
+            "user@-host",
+            "-laptop",
+            "lap top",
+        )
+        for dest in invalid_ssh:
+            with self.subTest(dest=dest):
+                escaped = dest.replace("\\", "\\\\")
+                cfg_file = self.box.write(
+                    "bad-ssh.toml",
+                    f'[[machine]]\nname = "laptop"\nssh = "{escaped}"\nroot = "~/cache"\n',
+                )
+                with self.assertRaisesRegex(ConfigError, r"machine\[0\]\.ssh:.*~/\.ssh/config"):
+                    load(cfg_file)
+
+        valid_ssh = (
+            "laptop",
+            "laptop.example",
+            "user@laptop.example",
+            "192.0.2.10",
+        )
+        for dest in valid_ssh:
+            with self.subTest(valid_dest=dest):
+                cfg_file = self.box.write(
+                    "good-ssh.toml",
+                    f'[[machine]]\nname = "laptop"\nssh = "{dest}"\nroot = "~/cache"\n',
+                )
+                loaded = load(cfg_file)
+                assert loaded is not None
+                self.assertEqual(loaded.machines[0].ssh, dest)
+
 
 if __name__ == "__main__":
     unittest.main()

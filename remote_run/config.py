@@ -259,6 +259,25 @@ def _parse_local(raw: object) -> Local:
     return Local(keep_first=keep_first, max_load=max_load, lock=lock)
 
 
+def _validate_ssh(value: object, key: str) -> str:
+    ssh = _require_nonempty_str(value, key)
+    invalid = (
+        ssh.startswith("-")
+        or any(ch.isspace() for ch in ssh)
+        or any(ch in ssh for ch in (":", "/", "\\", "[", "]"))
+    )
+    if not invalid and "@" in ssh:
+        parts = ssh.split("@")
+        if len(parts) != 2 or not parts[0] or not parts[1] or parts[1].startswith("-"):
+            invalid = True
+    if invalid:
+        raise ConfigError(
+            f"{key}: invalid ssh destination {ssh!r};"
+            " use a host name, user@host, or an alias in ~/.ssh/config (no ':', '/' or '\\')"
+        )
+    return ssh
+
+
 def _parse_machines(raw: object) -> tuple[Machine, ...]:
     if not isinstance(raw, list):
         raise ConfigError("machine: expected an array of tables")
@@ -278,9 +297,7 @@ def _parse_machines(raw: object) -> tuple[Machine, ...]:
             raise ConfigError(f"{prefix}.name: duplicate machine name {name!r}")
         seen_names.add(name)
 
-        ssh = _require_nonempty_str(entry["ssh"], f"{prefix}.ssh")
-        if ssh.startswith("-") or any(ch.isspace() for ch in ssh):
-            raise ConfigError(f"{prefix}.ssh: invalid ssh destination {ssh!r}")
+        ssh = _validate_ssh(entry["ssh"], f"{prefix}.ssh")
         root = _validate_remote_root(entry["root"], f"{prefix}.root")
         slots = _require_int(entry["slots"], f"{prefix}.slots", minimum=1) if "slots" in entry else 1
         max_load = (
