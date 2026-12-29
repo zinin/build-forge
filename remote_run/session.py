@@ -194,11 +194,6 @@ def _collapse_stderr(raw: bytes) -> str:
 
 
 def _terminate_proc(proc: subprocess.Popen[bytes], *, grace: float = 0.3) -> None:
-    if proc.stdin is not None:
-        try:
-            proc.stdin.close()
-        except OSError:
-            pass
     if proc.poll() is None:
         try:
             proc.terminate()
@@ -222,7 +217,7 @@ def _close_streams(proc: subprocess.Popen[bytes]) -> None:
         if stream is not None:
             try:
                 stream.close()
-            except OSError:
+            except (OSError, ValueError):
                 pass
 
 
@@ -289,13 +284,14 @@ def run_on(
     service = _service_prefix(machine, unit)
 
     cancelled: list[int | None] = [None]
+    cleaning_up = False
     previous_handlers: dict[int, Any] = {}
     is_main = threading.current_thread() is threading.main_thread()
 
     def _handle_signal(signum: int, _frame: Any) -> None:
         already = cancelled[0] is not None
         cancelled[0] = signum
-        if not already:
+        if not already and not cleaning_up:
             raise Cancelled(signum)
 
     proc: subprocess.Popen[bytes] | None = None
@@ -315,6 +311,15 @@ def run_on(
             hb_state["stop"] = True
             hb_cond.notify_all()
 
+    def _stop_and_terminate(grace: float = 0.3) -> None:
+        _stop_heartbeat()
+        if hb_thread is not None:
+            hb_thread.join(timeout=0.1)
+        if proc is not None:
+            _terminate_proc(proc, grace=grace)
+        if hb_thread is not None:
+            hb_thread.join(timeout=1.0)
+
     def _drain_stderr(stream: Any) -> None:
         try:
             while True:
@@ -323,7 +328,7 @@ def run_on(
                     break
                 if len(stderr_buf) < 16384:
                     stderr_buf.extend(chunk[: 16384 - len(stderr_buf)])
-        except OSError:
+        except (OSError, ValueError):
             pass
 
     def _stderr_detail(default: str) -> str:
@@ -360,6 +365,12 @@ def run_on(
 
         channel = Channel(proc.stdout, proc.stdin)
 
+        def _recv() -> tuple[bytes, bytes] | None:
+            try:
+                return channel.receive()
+            except OSError:
+                return None
+
         run_msg = {
             "type": "run",
             "root": machine.root,
@@ -377,7 +388,7 @@ def run_on(
         try:
             channel.send_json(run_msg)
         except (BrokenPipeError, OSError):
-            _terminate_proc(proc)
+            _stop_and_terminate()
             return Outcome(state="not started", reason=_stderr_detail("helper closed connection"))
 
         def _heartbeat_loop() -> None:
@@ -407,7 +418,7 @@ def run_on(
                 if now >= next_hb:
                     try:
                         channel.send(b"H")
-                    except (BrokenPipeError, OSError):
+                    except (BrokenPipeError, OSError, ValueError):
                         next_hb = float("inf")
                     else:
                         while next_hb <= now:
@@ -431,10 +442,10 @@ def run_on(
             _stop_heartbeat()
             if hb_thread is not None:
                 hb_thread.join(timeout=1.0)
-            if proc.stdin is not None:
+            if proc.stdin is not None and (hb_thread is None or not hb_thread.is_alive()):
                 try:
                     proc.stdin.close()
-                except OSError:
+                except (OSError, ValueError):
                     pass
             try:
                 proc.wait(timeout=1.0)
@@ -451,9 +462,9 @@ def run_on(
         # Wait for ready / refused
         ready_msg: dict[str, Any] | None = None
         while True:
-            frame = channel.receive()
+            frame = _recv()
             if frame is None:
-                _terminate_proc(proc)
+                _stop_and_terminate()
                 return Outcome(
                     state="not started",
                     reason=_stderr_detail("helper closed connection before ready"),
@@ -541,7 +552,7 @@ def run_on(
         try:
             channel.send_json(go_msg)
         except (BrokenPipeError, OSError):
-            _terminate_proc(proc)
+            _stop_and_terminate()
             return Outcome(
                 state="not started",
                 reason=_stderr_detail("helper closed connection before go"),
@@ -583,7 +594,7 @@ def run_on(
                     pass
 
         while True:
-            frame = channel.receive()
+            frame = _recv()
             if frame is None:
                 _flush_rewriters()
                 if exit_code is not None:
@@ -594,13 +605,13 @@ def run_on(
                         run_sec=run_sec,
                     )
                 if not started:
-                    _terminate_proc(proc)
+                    _stop_and_terminate()
                     return Outcome(
                         state="not started",
                         reason=_stderr_detail("helper closed connection before start"),
                         transfer_sec=transfer_sec,
                     )
-                _terminate_proc(proc)
+                _stop_and_terminate()
                 return Outcome(
                     state="lost",
                     code=75,
@@ -703,18 +714,23 @@ def run_on(
                     run_sec=time.monotonic() - run_start if started else 0.0,
                 )
     finally:
+        cleaning_up = True
         _stop_heartbeat()
         if hb_thread is not None:
             hb_thread.join(timeout=0.1)
-            if hb_thread.is_alive() and proc is not None:
-                _terminate_proc(proc, grace=0.2)
-                hb_thread.join(timeout=1.0)
         if proc is not None:
-            if not clean_exit:
+            if not clean_exit or (hb_thread is not None and hb_thread.is_alive()):
                 _terminate_proc(proc, grace=0.3)
+            if hb_thread is not None:
+                hb_thread.join(timeout=1.0)
+            if stderr_thread is not None:
+                stderr_thread.join(timeout=0.5)
             _close_streams(proc)
-        if stderr_thread is not None:
-            stderr_thread.join(timeout=0.5)
+        else:
+            if hb_thread is not None:
+                hb_thread.join(timeout=1.0)
+            if stderr_thread is not None:
+                stderr_thread.join(timeout=0.5)
         if is_main:
             for sig, handler in previous_handlers.items():
                 signal.signal(sig, handler)

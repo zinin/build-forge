@@ -1138,24 +1138,34 @@ _REMOTE_ENV_BASELINE: Tuple[str, ...] = (
     "GRADLE_USER_HOME",
     "CARGO_HOME",
     "RUSTUP_HOME",
-    "BUILD_FORGE_POWER_SUPPLY",
 )
 
 
 def _parse_jdk_major(text: str) -> Optional[str]:
+    lines = [
+        line for line in text.splitlines()
+        if not line.lstrip().startswith("Picked up ")
+    ]
+    filtered = "\n".join(lines)
     version_str: Optional[str] = None
-    for line in text.splitlines():
-        if "version" in line.lower():
-            match = re.search(r'"([^"]+)"', line)
-            if match:
-                version_str = match.group(1)
-                break
+    for line in lines:
+        match = re.search(r'\b(?:openjdk|java)\s+version\s+"([^"]+)"', line, re.IGNORECASE)
+        if match:
+            version_str = match.group(1)
+            break
     if version_str is None:
-        match = re.search(r'"(\d+(?:\.\d+)*[^"]*)"', text)
+        for line in lines:
+            if "version" in line.lower():
+                match = re.search(r'"([^"]+)"', line)
+                if match:
+                    version_str = match.group(1)
+                    break
+    if version_str is None:
+        match = re.search(r'"(\d+(?:\.\d+)*[^"]*)"', filtered)
         if match:
             version_str = match.group(1)
     if version_str is None:
-        match = re.search(r"\b(?:openjdk|java)\s+(\d+(?:\.\d+)*)", text, re.IGNORECASE)
+        match = re.search(r"\b(?:openjdk|java)\s+(\d+(?:\.\d+)*)", filtered, re.IGNORECASE)
         if match:
             version_str = match.group(1)
     if not version_str:
@@ -1338,10 +1348,20 @@ def _run_mode() -> None:
             _refuse("expected run message")
             return
 
-        _set_silence(float(run_msg.get("silence", 60.0)))
-        max_minutes = float(run_msg.get("max_minutes", 60.0))
-
         try:
+            raw_silence = run_msg.get("silence", 60.0)
+            if isinstance(raw_silence, bool):
+                raise ValueError("silence must be a number")
+            silence_val = float(raw_silence)
+            if not math.isfinite(silence_val) or silence_val <= 0:
+                raise ValueError("silence must be a positive finite number")
+            _set_silence(silence_val)
+            raw_max = run_msg.get("max_minutes", 60.0)
+            if isinstance(raw_max, bool):
+                raise ValueError("max_minutes must be a number")
+            max_minutes = float(raw_max)
+            if not math.isfinite(max_minutes) or max_minutes <= 0:
+                raise ValueError("max_minutes must be a positive finite number")
             store = Store(str(run_msg["root"]), str(run_msg["repo"]), str(run_msg["tree"]))
             locks = reserve(
                 store,
@@ -1416,8 +1436,7 @@ def _run_mode() -> None:
             if program not in ("gradle", "cargo"):
                 prog_comps = _validate_relpath(program, allow_empty=False)
                 remote_prog = _resolve_layout_dir(store, prog_comps, allow_leaf_symlink=False)
-                if os.path.isabs(remote_argv[0]):
-                    remote_argv[0] = remote_prog
+                remote_argv[0] = remote_prog
 
             if tool == "gradle" and "--no-daemon" not in remote_argv[1:]:
                 remote_argv.append("--no-daemon")

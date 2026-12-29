@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import io
+import json
 import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from dataclasses import replace
@@ -168,6 +170,7 @@ class SessionTests(unittest.TestCase):
             r"passing .*ORG_GRADLE_PROJECT_a.*held back: .*ORG_GRADLE_PROJECT_repoPassword",
         )
         self.assertIn("RUSTUP_AUTO_INSTALL=0\n", r.stdout)
+        self.assertNotIn("BUILD_FORGE_POWER_SUPPLY=", r.stdout)
 
     def test_service_limits(self) -> None:
         self.on()
@@ -491,6 +494,327 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual(outcome.state, "finished")
                 self.assertEqual(outcome.code, 7)
                 self.assertIn('running on "laptop"', said)
+
+    def test_stalled_heartbeat_write_does_not_deadlock_teardown(self) -> None:
+        with self.box.path_env():
+            cfg = config.load()
+            assert cfg is not None
+            wt = worktree.find(self.box.repo)
+            assert wt is not None
+            repo = cfg.repo_for(wt)
+            assert repo is not None
+            cmd = commands.resolve(["./gradlew", "build"], self.box.repo, wt.root)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                snap = snapshot.take(wt, Path(tmp))
+                job = session.Job(wt, repo, cmd, self.box.repo, snap, Path(tmp), False)
+
+                write_entered = threading.Event()
+                unblock_write = threading.Event()
+                close_while_writing: list[bool] = []
+                stream_lock = threading.Lock()
+                stderr_closed_before_eof: list[bool] = []
+
+                class _StalledStdin:
+                    def __init__(self) -> None:
+                        self.closed = False
+
+                    def write(self, data: bytes) -> int:
+                        with stream_lock:
+                            if self.closed:
+                                raise ValueError("write to closed file")
+                            if bytes(data).startswith(b"H"):
+                                write_entered.set()
+                                if not unblock_write.wait(timeout=3.0):
+                                    raise TimeoutError("deadlocked waiting for terminate")
+                                raise BrokenPipeError("ssh terminated")
+                            return len(data)
+
+                    def flush(self) -> None:
+                        if self.closed:
+                            raise ValueError("flush of closed file")
+
+                    def close(self) -> None:
+                        if not stream_lock.acquire(timeout=0.5):
+                            close_while_writing.append(True)
+                            unblock_write.set()
+                            with stream_lock:
+                                self.closed = True
+                            return
+                        try:
+                            self.closed = True
+                        finally:
+                            stream_lock.release()
+
+                class _BlockingStdout:
+                    def read(self, _n: int = -1) -> bytes:
+                        write_entered.wait(timeout=3.0)
+                        return b""
+
+                    def close(self) -> None:
+                        pass
+
+                class _SlowStderr:
+                    def __init__(self) -> None:
+                        self.closed = False
+                        self._done = threading.Event()
+
+                    def read(self, _n: int = -1) -> bytes:
+                        self._done.wait(timeout=3.0)
+                        if self.closed:
+                            stderr_closed_before_eof.append(True)
+                            raise ValueError("read of closed file")
+                        return b""
+
+                    def release(self) -> None:
+                        self._done.set()
+
+                    def close(self) -> None:
+                        self.closed = True
+                        self._done.set()
+
+                class _StalledProc:
+                    def __init__(self) -> None:
+                        self.stdin = _StalledStdin()
+                        self.stdout = _BlockingStdout()
+                        self.stderr = _SlowStderr()
+                        self.returncode: int | None = None
+
+                    def poll(self) -> int | None:
+                        return self.returncode
+
+                    def terminate(self) -> None:
+                        self.returncode = -15
+                        unblock_write.set()
+                        self.stderr.release()
+
+                    def kill(self) -> None:
+                        self.returncode = -9
+                        unblock_write.set()
+                        self.stderr.release()
+
+                    def wait(self, timeout: float | None = None) -> int:
+                        return self.returncode if self.returncode is not None else 0
+
+                thread_errors: list[BaseException] = []
+                orig_hook = threading.excepthook
+                threading.excepthook = lambda args: thread_errors.append(args.exc_value)
+                try:
+                    with mock.patch.object(machine, "open_helper", return_value=_StalledProc()):
+                        outcome = session.run_on(
+                            cfg.machines[0],
+                            job,
+                            replace(FAST, heartbeat=0.02),
+                            lambda _s: None,
+                        )
+                finally:
+                    threading.excepthook = orig_hook
+
+                self.assertEqual(outcome.state, "not started")
+                self.assertEqual(close_while_writing, [])
+                self.assertEqual(stderr_closed_before_eof, [])
+                self.assertEqual(thread_errors, [])
+
+    def test_signal_during_finally_cleanup_does_not_abort_teardown(self) -> None:
+        with self.box.path_env():
+            cfg = config.load()
+            assert cfg is not None
+            wt = worktree.find(self.box.repo)
+            assert wt is not None
+            repo = cfg.repo_for(wt)
+            assert repo is not None
+            cmd = commands.resolve(["./gradlew", "build"], self.box.repo, wt.root)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                snap = snapshot.take(wt, Path(tmp))
+                job = session.Job(wt, repo, cmd, self.box.repo, snap, Path(tmp), False)
+
+                streams_closed: list[str] = []
+
+                class _TrackStream(io.BytesIO):
+                    def __init__(self, label: str, initial: bytes = b"") -> None:
+                        super().__init__(initial)
+                        self._label = label
+
+                    def close(self) -> None:
+                        streams_closed.append(self._label)
+                        super().close()
+
+                class _SignalOnTerminateProc:
+                    def __init__(self) -> None:
+                        self.stdin = _TrackStream("stdin")
+                        self.stdout = _TrackStream("stdout")
+                        self.stderr = _TrackStream("stderr")
+                        self.returncode: int | None = None
+                        self._signalled = False
+
+                    def poll(self) -> int | None:
+                        return self.returncode
+
+                    def terminate(self) -> None:
+                        if not self._signalled:
+                            self._signalled = True
+                            handler = signal.getsignal(signal.SIGTERM)
+                            if callable(handler):
+                                handler(signal.SIGTERM, None)
+                        self.returncode = -15
+
+                    def kill(self) -> None:
+                        self.returncode = -9
+
+                    def wait(self, timeout: float | None = None) -> int:
+                        return self.returncode if self.returncode is not None else 0
+
+                prev_sigterm = signal.getsignal(signal.SIGTERM)
+                fake_proc = _SignalOnTerminateProc()
+                out_buf = io.BytesIO()
+                writer = helper.Channel(io.BytesIO(), out_buf)
+                writer.send_json({"type": "ready", "tree_dir": "/remote/tree", "bares": {}})
+                out_buf.seek(0)
+                fake_proc.stdout = _TrackStream("stdout", out_buf.getvalue())
+
+                try:
+                    with mock.patch.object(machine, "open_helper", return_value=fake_proc):
+                        outcome = session.run_on(cfg.machines[0], job, FAST, lambda _s: None)
+                finally:
+                    after_sigterm = signal.getsignal(signal.SIGTERM)
+                    signal.signal(signal.SIGTERM, prev_sigterm)
+
+                self.assertEqual(outcome.state, "not started")
+                self.assertEqual(after_sigterm, prev_sigterm)
+                self.assertEqual(set(streams_closed), {"stdin", "stdout", "stderr"})
+
+    def test_relative_gradlew_via_local_repo_dirname_runs_remotely(self) -> None:
+        r = self.on(f"../{self.box.repo.name}/gradlew", "build")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("args: build --no-daemon\n", r.stdout)
+        self.assertEqual(self.box.calls(), [str(self.box.tree())])
+
+    def test_parse_jdk_major_ignores_picked_up_java_tool_options(self) -> None:
+        banner = 'Picked up JAVA_TOOL_OPTIONS: -Dapp.version="1.2"\nopenjdk version "25.0.1" 2025-10-21\n'
+        self.assertEqual(helper._parse_jdk_major(banner), "JDK 25")
+
+    def test_channel_receive_oserror_yields_clean_outcome(self) -> None:
+        with self.box.path_env():
+            cfg = config.load()
+            assert cfg is not None
+            wt = worktree.find(self.box.repo)
+            assert wt is not None
+            repo = cfg.repo_for(wt)
+            assert repo is not None
+            cmd = commands.resolve(["./gradlew", "build"], self.box.repo, wt.root)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                snap = snapshot.take(wt, Path(tmp))
+                job = session.Job(wt, repo, cmd, self.box.repo, snap, Path(tmp), False)
+
+                class _ErrStdout:
+                    def __init__(self, prefix: bytes = b"") -> None:
+                        self._buf = io.BytesIO(prefix)
+
+                    def read(self, n: int = -1) -> bytes:
+                        data = self._buf.read(n)
+                        if data:
+                            return data
+                        raise OSError("connection reset by peer")
+
+                    def close(self) -> None:
+                        pass
+
+                class _ErrProc:
+                    def __init__(self, prefix: bytes = b"") -> None:
+                        self.stdin = io.BytesIO()
+                        self.stdout = _ErrStdout(prefix)
+                        self.stderr = io.BytesIO()
+                        self.returncode: int | None = 0
+
+                    def poll(self) -> int | None:
+                        return self.returncode
+
+                    def terminate(self) -> None:
+                        pass
+
+                    def kill(self) -> None:
+                        pass
+
+                    def wait(self, timeout: float | None = None) -> int:
+                        return 0
+
+                # Before ready -> "not started"
+                with mock.patch.object(machine, "open_helper", return_value=_ErrProc()):
+                    o1 = session.run_on(cfg.machines[0], job, FAST, lambda _s: None)
+                self.assertEqual(o1.state, "not started")
+
+                # After started -> "lost"
+                buf = io.BytesIO()
+                w = helper.Channel(io.BytesIO(), buf)
+                w.send_json({"type": "ready", "tree_dir": "/remote/tree", "bares": {"": "/r/root.git"}})
+                w.send_json({"type": "started"})
+                with (
+                    mock.patch.object(machine, "open_helper", return_value=_ErrProc(buf.getvalue())),
+                    mock.patch.object(snapshot, "push"),
+                ):
+                    o2 = session.run_on(cfg.machines[0], job, FAST, lambda _s: None)
+                self.assertEqual(o2.state, "lost")
+
+    def test_helper_refuses_malformed_silence_or_max_minutes(self) -> None:
+        with self.box.path_env():
+            m = Machine(name="laptop", ssh="laptop.example", root=str(self.box.there / "cache"))
+            for bad_field in ({"silence": "not-a-number"}, {"max_minutes": "bad"}, {"max_minutes": -1}):
+                with self.subTest(bad_field=bad_field):
+                    proc = machine.open_helper(m, "run")
+                    try:
+                        assert proc.stdin is not None and proc.stdout is not None
+                        ch = helper.Channel(proc.stdout, proc.stdin)
+                        msg = {
+                            "type": "run",
+                            "root": m.root,
+                            "repo": "r-1",
+                            "tree": "t-1",
+                            "slots": 1,
+                            "unit": "u-1",
+                            "stop_wait": 1.0,
+                            "min_free_bytes": 0,
+                            "fresh": False,
+                            "silence": 1.5,
+                            "max_minutes": 1.0,
+                            "part_paths": [""],
+                        }
+                        msg.update(bad_field)
+                        ch.send_json(msg)
+                        frame = ch.receive()
+                        self.assertIsNotNone(frame)
+                        assert frame is not None
+                        kind, payload = frame
+                        self.assertEqual(kind, b"J")
+                        reply = json.loads(payload.decode("utf-8"))
+                        self.assertEqual(reply.get("type"), "refused")
+                    finally:
+                        if proc.stdin is not None:
+                            proc.stdin.close()
+                        proc.wait(timeout=3.0)
+                        for s in (proc.stdout, proc.stderr):
+                            if s is not None:
+                                s.close()
+
+    def test_sandbox_finish_honors_timeout_with_open_stdout_pipe(self) -> None:
+        self.box.write("slow", "3")
+        p = self.box.start("--on", "laptop", "--", "./gradlew", "build", stdout_pipe=True)
+        try:
+            self.box.wait_for(self.box.started)
+            t0 = time.monotonic()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.box.finish(p, sec=0.2)
+            self.assertLess(time.monotonic() - t0, 1.5)
+        finally:
+            p.terminate()
+            if p.stdout is not None and not p.stdout.closed:
+                p.stdout.close()
+            try:
+                p.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait(timeout=2.0)
 
 
 if __name__ == "__main__":

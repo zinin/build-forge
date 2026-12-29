@@ -1073,11 +1073,13 @@ class Sandbox:
     def finish(self, p: subprocess.Popen[str], sec: float = 15) -> subprocess.CompletedProcess[str]:
         out_path, err_path = self._run_files[p]
         if out_path is None:
-            stdout = ""
             if p.stdout is not None and not p.stdout.closed:
-                stdout = p.stdout.read()
-                p.stdout.close()
-            code = p.wait(timeout=sec)
+                stdout, _ = p.communicate(timeout=sec)
+                stdout = stdout or ""
+                code = p.returncode
+            else:
+                stdout = ""
+                code = p.wait(timeout=sec)
         else:
             code = p.wait(timeout=sec)
             stdout = out_path.read_text(encoding="utf-8", errors="replace")
