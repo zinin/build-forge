@@ -3,10 +3,15 @@ from __future__ import annotations
 import io
 import json
 import os
+import shlex
+import shutil
 import signal
 import stat
+import subprocess
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from typing import Callable
 from unittest import mock
 
 from remote_run import cli, config, machine, session, snapshot, worktree
@@ -20,6 +25,11 @@ class FlowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.box = Sandbox()
         self.addCleanup(self.box.close)
+        # Tests that call cli.main() in this process must not see the environment of whoever runs them:
+        # inside `herdr-review exclusive`, for example, every run would stay here
+        env = mock.patch.dict(os.environ, self.box._base_env(), clear=True)
+        env.start()
+        self.addCleanup(env.stop)
         self.box.config()
         self.box.write("marker", "ok")
         self.journal = self.box.here / ".local" / "state" / "build-forge" / "remote-run.jsonl"
@@ -627,6 +637,49 @@ class FlowTests(unittest.TestCase):
                     self.assertEqual(stderr_buf.getvalue().splitlines()[-1], "remote-run: exit 130")
         finally:
             os.chdir(orig_cwd)
+
+    def cancel_when(self, reached: Callable[[], object], sig: signal.Signals) -> subprocess.CompletedProcess[str]:
+        with self.box.busy_here():
+            p = self.box.start(*BUILD, timing=replace(FAST, probe=10))
+            self.box.wait_for(reached)
+            p.send_signal(sig)
+            return self.box.finish(p)
+
+    def test_cancelled_while_probing_prints_the_last_line(self) -> None:
+        self.box.config(machine={"ssh": "silent.example"})
+        for sig, code in ((signal.SIGTERM, 143), (signal.SIGHUP, 129), (signal.SIGINT, 130)):
+            with self.subTest(sig=sig.name):
+                r = self.cancel_when(self.box._ssh_pids, sig)
+                last = (r.stderr.splitlines() or [""])[-1]
+                self.assertEqual((r.returncode, last), (code, f"remote-run: exit {code}"))
+                self.assertEqual(self.box._ssh_pids(), [])
+
+    def test_cancelled_snapshot_is_not_left_behind(self) -> None:
+        adding = self.box.root / "adding"
+        real_git = shutil.which("git") or "/usr/bin/git"
+        self.box._write_executable(
+            self.box.here / "bin" / "git",
+            f'#!/bin/sh\ncase " $* " in *" add -A "*) : > {shlex.quote(str(adding))}; exec sleep 30;; esac\nexec {real_git} "$@"\n',
+        )
+        r = self.cancel_when(adding.exists, signal.SIGTERM)
+        self.assertEqual((r.returncode, self.box.calls()), (143, []))
+        self.assertEqual(list(self.box._tmp_dir.glob("remote-run-snap-*")), [])
+
+    def test_unexpected_error_is_not_a_red_build(self) -> None:
+        orig_cwd = os.getcwd()
+        os.chdir(self.box.repo)
+        stderr_buf = io.StringIO()
+        try:
+            with (
+                self.box.path_env(),
+                mock.patch.object(session, "run_on", side_effect=RuntimeError("boom")),
+                mock.patch("sys.stderr", stderr_buf),
+            ):
+                rc = cli.main(["--on", "laptop", *BUILD], timing=FAST)
+        finally:
+            os.chdir(orig_cwd)
+        self.assertEqual((rc, stderr_buf.getvalue().splitlines()[-1]), (75, "remote-run: exit 75"))
+        self.assertIn("boom", stderr_buf.getvalue())
 
 
 if __name__ == "__main__":

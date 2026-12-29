@@ -1,17 +1,15 @@
 from __future__ import annotations
 
 import os
-import shutil
 import stat
-import sys
 import tarfile
 import time
 import zlib
 from pathlib import Path
-from typing import Any, BinaryIO, Sequence
+from typing import BinaryIO, Sequence
 
 from remote_run import worktree as worktree_mod
-from remote_run.helper import FileLock
+from remote_run.helper import FileLock, rmtree_writable
 from remote_run.worktree import Worktree
 
 _ASIDE_MAX_AGE_SECONDS = 7 * 86400
@@ -52,28 +50,7 @@ def _rmtree_force(path: Path, *, within: Path) -> None:
         os.unlink(path)
         return
 
-    abs_within = os.path.abspath(within)
-
-    def _retry_writable(func: Any, target: str, exc: BaseException) -> None:
-        if not isinstance(exc, PermissionError):
-            raise exc
-        for candidate in (os.path.dirname(target), target):
-            if not candidate or not os.path.lexists(candidate) or os.path.islink(candidate):
-                continue
-            try:
-                if os.path.commonpath([abs_within, os.path.abspath(candidate)]) != abs_within:
-                    continue
-                mode = os.lstat(candidate).st_mode
-                add = stat.S_IWUSR | stat.S_IRUSR | (stat.S_IXUSR if stat.S_ISDIR(mode) else 0)
-                os.chmod(candidate, mode | add)
-            except OSError:
-                pass
-        func(target)
-
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(path, onexc=_retry_writable)
-    else:
-        shutil.rmtree(path, onerror=lambda f, p, ei: _retry_writable(f, p, ei[1]))
+    rmtree_writable(str(path), str(within))
 
 
 def _cleanup_old_aside(aside: Path, now: float) -> None:

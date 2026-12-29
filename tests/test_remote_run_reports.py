@@ -17,7 +17,7 @@ from unittest import mock
 
 from remote_run import commands, config, helper, machine, reports, session, snapshot, worktree
 from remote_run.helper import FileLock
-from tests.remote_fakes import FAST, REPO_ROOT, Sandbox
+from tests.remote_fakes import FAST, REPO_ROOT, Sandbox, older_python
 
 _CUT_SSH_WRAPPER = """\
 #!/usr/bin/env python3
@@ -403,6 +403,24 @@ class ReportsTests(unittest.TestCase):
                 lines.index("remote-run: built files here are the old ones"),
                 len(lines) - 1,
             )
+
+    @unittest.skipUnless(older_python(), "needs Python 3.9, 3.10 or 3.11")
+    def test_reports_come_back_from_an_older_python(self) -> None:
+        used = self.box.use_python_there(older_python() or "")
+        self.box.write("marker", "fresh")
+        r = self.on()
+        self.assertTrue(used.exists())
+        self.assertNotIn("not delivered", r.stderr)
+        self.assertEqual((self.box.repo / "build/reports/tests/index.html").read_text(), "fresh")
+
+    def test_closed_directory_in_the_old_report_is_no_obstacle(self) -> None:
+        self.box.write("marker", "fresh")
+        self.box.write("build/reports/closed/x", "")
+        (self.box.repo / "build/reports/closed").chmod(0)
+        r = self.on()
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual((self.box.repo / "build/reports/tests/index.html").read_text(), "fresh")
+        self.assertEqual(sorted(p.name for p in (self.box.repo / "build").iterdir()), ["reports", "test-results"])
 
     def test_only_directories_touched_by_this_run(self) -> None:
         self.assertEqual(self.changed_after_touching("a/build/reports"), ["a/build/reports"])

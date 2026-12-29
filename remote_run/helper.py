@@ -7,6 +7,7 @@ except ImportError:
     fcntl = None  # type: ignore[assignment]
 import fnmatch
 import functools
+import gzip
 import hashlib
 import json
 import math
@@ -360,7 +361,8 @@ def _service_running(env: Dict[str, str]) -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     state = proc.stdout.decode("utf-8", errors="replace").strip()
-    return state in ("running", "degraded")
+    # "starting": nobody is logged in there and this very SSH login has started the manager
+    return state in ("running", "degraded", "starting")
 
 
 def _git_version(env: Dict[str, str]) -> str:
@@ -493,19 +495,21 @@ def _assert_strictly_inside(path: str, base: str) -> None:
         _check_within(os.path.realpath(abs_path), real_base, strict=True)
 
 
-def _safe_rmtree(path: str, *, within: str) -> None:
-    _assert_strictly_inside(path, within)
-    if not os.path.lexists(path):
-        return
-    if os.path.islink(path) or not os.path.isdir(path):
-        os.unlink(path)
-        return
-
+def rmtree_writable(path: str, within: str) -> None:
+    """shutil.rmtree that gives itself the permissions it lacks, but only inside `within`."""
     abs_within = os.path.abspath(within)
+    retried: Set[str] = set()
 
-    def _retry_writable(func: Any, target: str, exc: BaseException) -> None:
-        if not isinstance(exc, PermissionError):
+    def _remove(target: str) -> None:
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(target, onexc=_retry_writable)
+        else:
+            shutil.rmtree(target, onerror=lambda f, p, ei: _retry_writable(f, p, ei[1]))
+
+    def _retry_writable(_func: Any, target: str, exc: BaseException) -> None:
+        if not isinstance(exc, PermissionError) or target in retried:
             raise exc
+        retried.add(target)
         for candidate in (os.path.dirname(target), target):
             if not candidate or not os.path.lexists(candidate) or os.path.islink(candidate):
                 continue
@@ -517,12 +521,22 @@ def _safe_rmtree(path: str, *, within: str) -> None:
                 os.chmod(candidate, mode | add)
             except OSError:
                 pass
-        func(target)
+        if os.path.isdir(target) and not os.path.islink(target):
+            _remove(target)  # it could not be opened, so everything in it is still there
+        else:
+            os.unlink(target)
 
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(path, onexc=_retry_writable)
-    else:
-        shutil.rmtree(path, onerror=lambda f, p, ei: _retry_writable(f, p, ei[1]))
+    _remove(path)
+
+
+def _safe_rmtree(path: str, *, within: str) -> None:
+    _assert_strictly_inside(path, within)
+    if not os.path.lexists(path):
+        return
+    if os.path.islink(path) or not os.path.isdir(path):
+        os.unlink(path)
+        return
+    rmtree_writable(path, within)
 
 
 def _safe_unlink(path: str, *, within: str) -> None:
@@ -853,7 +867,9 @@ def _gc_auto_bares(
         except ValueError:
             continue
         if os.path.isdir(bare_dir):
-            _git_proc(["--git-dir=" + bare_dir, "gc", "--auto", "-q"], env=env)
+            # In the foreground: systemd stops everything the service leaves behind, a background gc too
+            foreground = ["-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false"]
+            _git_proc([*foreground, "--git-dir=" + bare_dir, "gc", "--auto", "-q"], env=env)
 
 
 def _read_tree_used(meta_path: str) -> float:
@@ -969,11 +985,17 @@ def make_room(
 
     candidates.sort(key=lambda item: (item[0], item[1], item[2]))
 
+    def _delete(entry: Tuple[float, str, str, str, str, str]) -> Set[str]:
+        try:
+            return _delete_tree_entry(store, *entry[1:], env=env)
+        except OSError:
+            return set()  # e.g. files of a container's root: it keeps its metadata, the next run tries again
+
     remaining: List[Tuple[float, str, str, str, str, str]] = []
     touched: Set[str] = set()
     for entry in candidates:
         if now - entry[0] > _TREE_MAX_AGE_SECONDS:
-            touched.update(_delete_tree_entry(store, *entry[1:], env=env))
+            touched.update(_delete(entry))
         else:
             remaining.append(entry)
     _gc_auto_bares(touched, store.root, env=env)
@@ -984,7 +1006,7 @@ def make_room(
             for entry in remaining:
                 if _disk_free_bytes(store.root) >= min_free_bytes:
                     break
-                touched2.update(_delete_tree_entry(store, *entry[1:], env=env))
+                touched2.update(_delete(entry))
         _gc_auto_bares(touched2, store.root, env=env)
         free = _disk_free_bytes(store.root)
     except OSError as exc:
@@ -1506,7 +1528,10 @@ class _TarChannelWriter:
 def _stream_reports(channel: Channel, tree_dir: str, report_dirs: Sequence[str]) -> None:
     writer = _TarChannelWriter(channel)
     open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC
-    with tarfile.open(fileobj=writer, mode="w|gz", compresslevel=1) as tar:  # type: ignore[arg-type]
+    # Not mode="w|gz": before Python 3.12 tarfile takes no compresslevel for a stream
+    with gzip.GzipFile(fileobj=writer, mode="wb", compresslevel=1) as packed, tarfile.open(
+        fileobj=packed, mode="w|"
+    ) as tar:
         for rel_dir in report_dirs:
             abs_dir = os.path.join(tree_dir, *rel_dir.split("/"))
             try:
@@ -1574,6 +1599,7 @@ def _stream_reports(channel: Channel, tree_dir: str, report_dirs: Sequence[str])
 
 
 def _run_mode() -> None:
+    service_start = time.monotonic()
     channel = Channel(sys.stdin.buffer, sys.stdout.buffer)
     msg_queue: Any = queue.Queue()
     watch_cond = threading.Condition()
@@ -1679,6 +1705,8 @@ def _run_mode() -> None:
             max_minutes = float(raw_max)
             if not math.isfinite(max_minutes) or max_minutes <= 0:
                 raise ValueError("max_minutes must be a positive finite number")
+            # From the start of the service, like RuntimeMaxSec: systemd would stop the run without a reason
+            deadline = service_start + max_minutes * 60.0
             setup_env = _overlay_env(run_msg.get("machine_env"))
             store = Store(str(run_msg["root"]), str(run_msg["repo"]), str(run_msg["tree"]))
             locks = reserve(
@@ -1784,7 +1812,7 @@ def _run_mode() -> None:
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
-                        timeout=max(1.0, max_minutes * 60.0),
+                        timeout=max(0.01, deadline - time.monotonic()),
                         check=False,
                     )
                 except subprocess.TimeoutExpired as exc:
@@ -1849,7 +1877,7 @@ def _run_mode() -> None:
         timed_out = False
         rc = 0
         try:
-            rc = child.wait(timeout=max(0.01, max_minutes * 60.0))
+            rc = child.wait(timeout=max(0.01, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
             timed_out = True
             try:

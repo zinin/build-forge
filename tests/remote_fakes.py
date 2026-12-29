@@ -6,6 +6,7 @@ import fcntl
 import functools
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -738,6 +739,15 @@ def user_systemd_works() -> bool:
         return False
 
 
+def older_python() -> str | None:
+    """Python 3.9 to 3.11, if this machine has one: the other side may run it, this side may not."""
+    for minor in (9, 10, 11):
+        found = shutil.which(f"python3.{minor}")
+        if found:
+            return found
+    return None
+
+
 class Sandbox:
     def __init__(self, *, real_systemd: bool = False) -> None:
         self._real_systemd = real_systemd
@@ -914,6 +924,15 @@ class Sandbox:
                 else:
                     os.environ[key] = old
 
+    def use_python_there(self, python: str) -> Path:
+        """Returns the file that appears once that Python has been started there."""
+        used = self.there / "python-used"
+        self._write_executable(
+            self._there_bin / "python3",
+            f"#!/bin/sh\n: > {shlex.quote(str(used))}\nexec {shlex.quote(python)} \"$@\"\n",
+        )
+        return used
+
     def service_args(self) -> list[str]:
         if not self._service_args_file.exists():
             return []
@@ -1030,6 +1049,7 @@ class Sandbox:
         stdin: str = "",
         timing: Timing = FAST,
         stdout_pipe: bool = False,
+        stderr_pipe: bool = False,
     ) -> subprocess.Popen[str]:
         self._run_counter += 1
         prefix = self._runs_dir / f"run-{self._run_counter}"
@@ -1042,32 +1062,18 @@ class Sandbox:
         child_env.update(env)
 
         payload = json.dumps({"argv": list(args), "timing": dataclasses.asdict(timing)})
-        if stdout_pipe:
-            with open(in_path, "rb") as in_fh, open(err_path, "wb") as err_fh:
-                proc = subprocess.Popen(
-                    [sys.executable, str(self._runner_path), payload],
-                    cwd=self.repo if cwd is None else Path(cwd),
-                    env=child_env,
-                    stdin=in_fh,
-                    stdout=subprocess.PIPE,
-                    stderr=err_fh,
-                    text=True,
-                )
-            self._procs.append(proc)
-            self._run_files[proc] = (None, err_path)
-            return proc
         with open(in_path, "rb") as in_fh, open(out_path, "wb") as out_fh, open(err_path, "wb") as err_fh:
             proc = subprocess.Popen(
                 [sys.executable, str(self._runner_path), payload],
                 cwd=self.repo if cwd is None else Path(cwd),
                 env=child_env,
                 stdin=in_fh,
-                stdout=out_fh,
-                stderr=err_fh,
+                stdout=subprocess.PIPE if stdout_pipe else out_fh,
+                stderr=subprocess.PIPE if stderr_pipe else err_fh,
                 text=True,
             )
         self._procs.append(proc)
-        self._run_files[proc] = (out_path, err_path)
+        self._run_files[proc] = (None if stdout_pipe else out_path, err_path)
         return proc
 
     def finish(self, p: subprocess.Popen[str], sec: float = 15) -> subprocess.CompletedProcess[str]:

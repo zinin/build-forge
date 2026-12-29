@@ -397,6 +397,13 @@ class MachineTests(unittest.TestCase):
         self.assertIsNone(p_off.error)
         self.assertFalse(p_off.service_ok)
 
+    def test_user_manager_that_is_still_starting_is_accepted(self) -> None:
+        # Nobody is logged in there: the SSH login itself starts the manager and meets it in this state
+        (self.box.there / "systemd-state").write_text("starting\n", encoding="utf-8")
+        (p,) = probe_all([Machine(name="laptop", ssh="laptop.example", root="~/cache")], timeout=5.0)
+        self.assertIsNone(p.error)
+        self.assertTrue(p.service_ok)
+
     def test_ssh_flags_open_helper_with_service_and_fake_tools(self) -> None:
         self.assertEqual(
             SSH,

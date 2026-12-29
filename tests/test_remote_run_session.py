@@ -17,7 +17,7 @@ from unittest import mock
 
 from remote_run import commands, config, helper, machine, session, snapshot, worktree
 from remote_run.config import Machine
-from tests.remote_fakes import FAST, Sandbox, user_systemd_works
+from tests.remote_fakes import FAST, Sandbox
 
 
 class SessionTests(unittest.TestCase):
@@ -25,8 +25,6 @@ class SessionTests(unittest.TestCase):
         self.box = Sandbox()
         self.addCleanup(self.box.close)
         self.box.config()
-        self._active_box = self.box
-        self._active_how: object = None
 
     def on(
         self,
@@ -90,52 +88,6 @@ class SessionTests(unittest.TestCase):
         (box.there / "cargo-version").write_text("cargo 1.90.0\n", encoding="utf-8")
         return box.run("--on", "laptop", "--", "cargo", "test")
 
-    # --- Helpers for test_nothing_is_left_there ---
-
-    def start_and_break(
-        self,
-        how: object,
-        *,
-        real_systemd: bool = False,
-    ) -> subprocess.Popen[str]:
-        box = Sandbox(real_systemd=real_systemd)
-        self.addCleanup(box.close)
-        box.config()
-        box.write("slow", "60")
-        box.write("orphan", "")
-        self.box = box
-        self._active_box = box
-        self._active_how = how
-
-        stdout_pipe = how == "close stdout"
-        proc = box.start(
-            "--on",
-            "laptop",
-            "--",
-            "./gradlew",
-            "build",
-            stdout_pipe=stdout_pipe,
-        )
-        box.wait_for(lambda: box.started() and len(box.sleepers()) >= 2)
-
-        if isinstance(how, signal.Signals):
-            proc.send_signal(how)
-        elif how == "cut":
-            box.cut()
-        elif how == "freeze":
-            box.freeze()
-        elif how == "close stdout":
-            assert proc.stdout is not None
-            proc.stdout.close()
-        else:
-            raise AssertionError(f"unknown break mode: {how!r}")
-        return proc
-
-    def finish(self, p: subprocess.Popen[str]) -> subprocess.CompletedProcess[str]:
-        if self._active_how == "freeze":
-            self._active_box.cut()
-        return self._active_box.finish(p)
-
     # --- 8 prescribed tests from the Task 7 brief ---
 
     def test_output_code_and_paths_look_local(self) -> None:
@@ -191,42 +143,12 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual((r.returncode, self.box.calls()), (75, []))
                 self.assertRegex(r.stderr, f'"laptop" did not start: .*{word}')
 
-    def test_nothing_is_left_there(self) -> None:
-        for how, code in (
-            (signal.SIGTERM, 143),
-            (signal.SIGKILL, -9),
-            ("cut", 75),
-            ("freeze", 75),
-            ("close stdout", 141),
-        ):
-            with self.subTest(how=how):
-                p = self.start_and_break(how)
-                self.box.wait_for(lambda: not self.box.sleepers())
-                result = self.finish(p)
-                self.assertEqual(result.returncode, code)
-                if code != -9:
-                    self.assertEqual(result.stderr.splitlines()[-1], f"remote-run: exit {code}")
-
-    def test_time_limit(self) -> None:
-        self.box.config(machine={"max_minutes": 0.02})
-        self.box.write("slow", "60")
-        r = self.on()
-        self.assertEqual(r.returncode, 75)
-        self.assertIn("max_minutes", r.stderr)
-        self.box.wait_for(lambda: not self.box.sleepers())
-
     def test_long_silence_prints_a_line(self) -> None:
         self.box.write("slow", "1")
         self.assertIn(
             'remote-run: still running on "laptop"',
             self.on(timing=replace(FAST, notice=0.3)).stderr,
         )
-
-    @unittest.skipUnless(user_systemd_works(), "needs a systemd user manager")
-    def test_real_systemd_kills_what_left_the_session(self) -> None:
-        p = self.start_and_break(signal.SIGKILL, real_systemd=True)
-        self.box.wait_for(lambda: not self.box.sleepers())
-        self.assertEqual(self.finish(p).returncode, -9)
 
     # --- Additional edge-case & unit tests ---
 

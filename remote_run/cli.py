@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
@@ -31,8 +32,14 @@ class _WaitCancelled(Exception):
 
 def _say(message: str) -> None:
     with _SAY_LOCK:
-        sys.stderr.write(f"remote-run: {message}\n")
-        sys.stderr.flush()
+        try:
+            sys.stderr.write(f"remote-run: {message}\n")
+            sys.stderr.flush()
+        except OSError:
+            # Nobody reads stderr any more. The run goes on, and Python's own flush at exit must not fail either
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stderr.fileno())
+            os.close(devnull)
 
 
 def _finish(code: int) -> int:
@@ -288,10 +295,30 @@ def main(argv: Sequence[str] | None = None, *, timing: Timing = Timing()) -> int
             return 1
         return hook.run(sys.stdin, sys.stderr)
 
+    previous: dict[int, Any] = {}
+
+    def _cancel(signum: int, _frame: Any) -> None:
+        for sig in previous:
+            signal.signal(sig, signal.SIG_IGN)  # a second signal must not interrupt the cleanup after the first
+        raise session.Cancelled(signum)
+
     try:
+        if threading.current_thread() is threading.main_thread():
+            for sig in _WAIT_SIGNALS:
+                previous[sig] = signal.getsignal(sig)
+                signal.signal(sig, _cancel)
         return _run_main(args, timing=timing)
+    except session.Cancelled as exc:
+        return _finish(128 + exc.signum)
     except KeyboardInterrupt:
         return _finish(130)
+    except Exception as exc:
+        _say(f"internal error: {type(exc).__name__}: {exc}")
+        traceback.print_exc()
+        return _finish(75)  # there is no result; code 1 would read as a failed build
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 def _run_main(args: list[str], *, timing: Timing) -> int:

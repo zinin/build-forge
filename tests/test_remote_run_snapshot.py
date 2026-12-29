@@ -162,6 +162,8 @@ class SnapshotTests(unittest.TestCase):
     def _setup_submodules(self) -> None:
         self.lib_origin = _init_sub_origin(self.box, self.box.there / "lib-origin", {"a": "base"})
         self.off_origin = _init_sub_origin(self.box, self.box.there / "off-origin", {"b": "base"})
+        # It would take a push, so that a leak shows up as a commit and not as a refused push
+        self.box.git("config", "receive.denyCurrentBranch", "ignore", cwd=self.lib_origin)
         self.box.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(self.lib_origin), "lib")
         self.box.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(self.off_origin), "off")
         self.box.git("commit", "-qm", "add submodules")
@@ -243,6 +245,13 @@ class SnapshotTests(unittest.TestCase):
         pushed_lib = self.box.git("rev-parse", "refs/snapshots/snap", cwd=self._bare_for("lib")).strip()
         self.assertEqual(links["lib"], pushed_lib)
         self.assertNotIn("unpublished", self.box.git("log", "--all", "--format=%s", cwd=self.lib_origin))
+
+    def test_unpublished_submodule_commit_does_not_reach_its_origin(self) -> None:
+        self._setup_submodules()
+        # Without further edits the snapshot points at this very commit, and git could push it on demand
+        self.box.git("commit", "-qam", "unpublished too", cwd=self.box.repo / "lib")
+        self.assertEqual(self.sent(part="lib")["a"], b"edited")
+        self.assertEqual(self.box.git("log", "--all", "--format=%s", cwd=self.lib_origin), "sub base\n")
 
     def test_what_stays_here(self) -> None:
         def lfs_attribute(box: Sandbox) -> Path:

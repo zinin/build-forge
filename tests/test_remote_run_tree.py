@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import errno
+import hashlib
 import json
 import os
 import shutil
@@ -177,6 +179,13 @@ class TreeTests(unittest.TestCase):
         (self.box.repo / "lib" / "sub.txt").write_text("dirty\n", encoding="utf-8")
         (self.box.repo / "lib" / "extra.txt").write_text("sub-new\n", encoding="utf-8")
 
+    def line_endings_against_gitattributes(self) -> None:
+        self.box.write(".gitattributes", "* text=auto\n*.bat text eol=crlf\n")
+        self.box.git("add", ".gitattributes")
+        self.box.git("commit", "-qm", "attributes")
+        self.box.write("new-crlf.txt", "seven\r\neight\r\n")
+        self.box.write("new-lf.bat", "nine\nten\n")
+
     def leave_traces(self) -> None:
         self.box.write(".gitignore", "build/\n*.tmp\n")
         self.box.git("add", ".gitignore")
@@ -261,6 +270,7 @@ class TreeTests(unittest.TestCase):
             self.nothing,
             self.only_a_new_file,
             self.edits_deletion_crlf_and_dirty_submodule,
+            self.line_endings_against_gitattributes,
         ):
             with self.subTest(state=prepare.__name__):
                 prepare()
@@ -778,6 +788,50 @@ class TreeTests(unittest.TestCase):
         self.assertEqual(self.snapshot_refs(), [])
         self.assertFalse(Path(st.meta_path).exists())
         self.assertFalse(self.lock_file("dying").exists())
+
+    def test_gc_is_over_when_make_room_returns(self) -> None:
+        # Left in the background it dies with the service, and the bare repositories only grow
+        self._populate_room_fixture()
+        bare = Path(self.store("current").bare(""))
+        self.box.git("config", "gc.auto", "1", cwd=bare)
+        # git judges by the number of objects in objects/17
+        bait = (text for text in map(str, range(10**6)) if hashlib.sha1(f"blob {len(text)}\0{text}".encode()).hexdigest().startswith("17"))
+        for idx in range(3):
+            path = self.box.root / f"bait-{idx}"
+            path.write_text(next(bait), encoding="utf-8")
+            self.box.git("hash-object", "-w", str(path), cwd=bare)
+        self.assertIn("\npacks: 0\n", self.box.git("count-objects", "-v", cwd=bare))
+        make_room(self.store("current"), 0, NOW)
+        self.assertNotIn("\npacks: 0\n", self.box.git("count-objects", "-v", cwd=bare))
+
+    def test_old_folder_that_cannot_be_deleted_is_skipped(self) -> None:
+        # Files a container left as root: one such folder must not close the machine for every run
+        self._populate_room_fixture()
+        real = shutil.rmtree
+
+        def _refuse(path: object, *args: object, **kwargs: object) -> None:
+            if Path(str(path)).name == "8d":
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            real(path, *args, **kwargs)  # type: ignore[arg-type]
+
+        with mock.patch.object(helper.shutil, "rmtree", side_effect=_refuse):
+            make_room(self.store("current"), 0, NOW)
+            with self.assertRaisesRegex(NotStarted, "not enough free disk space"):
+                make_room(self.store("current"), 10**18, NOW)
+        self.assertEqual(self.folders(), ["2d", "8d", "current"])
+        # Its metadata stays, so the next run tries again
+        self.assertTrue(Path(self.store("8d").meta_path).exists())
+        make_room(self.store("current"), 0, NOW)
+        self.assertEqual(self.folders(), ["2d", "current"])
+
+    def test_directory_without_permissions_is_deleted(self) -> None:
+        self._populate_room_fixture()
+        locked = Path(self.store("8d").tree_dir) / "build" / "locked"
+        (locked / "inner").mkdir(parents=True)
+        (locked / "inner" / "file").touch()
+        locked.chmod(0)
+        make_room(self.store("current"), 0, NOW)
+        self.assertEqual(self.folders(), ["1d", "2d", "current"])
 
 
 if __name__ == "__main__":
