@@ -14,6 +14,7 @@ import math
 import os
 import queue
 import re
+import select
 import shutil
 import stat
 import struct
@@ -2150,18 +2151,51 @@ def _run_mode() -> None:
 
         stream_lock = threading.Lock()
         stream_open = [True]
+        child_exited = threading.Event()
+        post_exit_byte_cap = 4 * 1024 * 1024
 
         def _pump(stream: Any, kind: bytes) -> None:
             fd = stream.fileno()
+            read_budget = 2.0
+            post_exit_bytes = 0
             try:
                 while True:
+                    exited = child_exited.is_set()
+                    if exited:
+                        remaining_deadline = deadline - time.monotonic()
+                        if (
+                            read_budget <= 0
+                            or post_exit_bytes >= post_exit_byte_cap
+                            or remaining_deadline <= 0
+                        ):
+                            break
+                        wait_sec = min(read_budget, remaining_deadline, 0.05)
+                    else:
+                        wait_sec = 0.05
+
+                    t0 = time.monotonic()
+                    try:
+                        readable, _, _ = select.select([fd], [], [], wait_sec)
+                    except (OSError, ValueError):
+                        break
+                    if not readable:
+                        if exited:
+                            read_budget -= max(0.0, time.monotonic() - t0)
+                        continue
+
                     chunk = os.read(fd, 65536)
+                    if exited:
+                        read_budget -= max(0.0, time.monotonic() - t0)
                     if not chunk:
                         break
                     with stream_lock:
                         if not stream_open[0]:
                             break
                         channel.send(kind, chunk)
+                    if exited:
+                        post_exit_bytes += len(chunk)
+                        if post_exit_bytes >= post_exit_byte_cap:
+                            break
             except OSError:
                 pass
 
@@ -2192,9 +2226,9 @@ def _run_mode() -> None:
                 except subprocess.TimeoutExpired:
                     pass
 
-        drain_deadline = time.monotonic() + 2.0
+        child_exited.set()
         for thread in (t_out, t_err):
-            thread.join(timeout=max(0.0, drain_deadline - time.monotonic()))
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
         with stream_lock:
             stream_open[0] = False
 
