@@ -46,6 +46,8 @@ CARGO_HEAVY = [
     "--locked test",
     "test --workspace --no-fail-fast",
     "test -- --test-threads=1",
+    "test -- --test-threads 1",
+    "test -- --nocapture --skip slow --format terse",
     "clippy --workspace --all-targets -- -D warnings",
 ]
 CARGO_HERE = [
@@ -66,6 +68,10 @@ CARGO_HERE = [
     "test --target x86_64-pc-windows-msvc",
     "test --offline",
     "test -- /tmp/x",
+    "test -- some_name",
+    "test --workspace -- --exact a::b",
+    "test -- --test-threads 1 some_name",
+    "test -- --skip slow some_name",
 ]
 
 
@@ -118,9 +124,9 @@ class CommandClassificationTests(unittest.TestCase):
         self.assertFalse(self.verdict("gradle", f"-p ../{repo_name}/sub build", cwd=self.root).heavy)
         self.assertFalse(self.verdict("gradle", f"-p ../../{repo_name}/lib build", cwd=self.root / "app").heavy)
         self.assertFalse(self.verdict("gradle", f"build -Pout=../{repo_name}/sub", cwd=self.root).heavy)
-        self.assertTrue(self.verdict("cargo", "test -- ../lib", cwd=self.root / "app").heavy)
-        self.assertFalse(self.verdict("cargo", "test -- ../../outside", cwd=self.root / "app").heavy)
-        self.assertFalse(self.verdict("cargo", f"test -- ../{repo_name}/sub", cwd=self.root).heavy)
+        self.assertTrue(self.verdict("cargo", "test -- --logfile=../lib/log", cwd=self.root / "app").heavy)
+        self.assertFalse(self.verdict("cargo", "test -- --logfile=../../outside", cwd=self.root / "app").heavy)
+        self.assertFalse(self.verdict("cargo", f"test -- --logfile=../{repo_name}/sub", cwd=self.root).heavy)
 
     def test_member_crate_is_not_the_whole_workspace(self) -> None:
         (self.root / "Cargo.toml").write_text("[workspace]\nmembers = ['crates/a']\n", encoding="utf-8")

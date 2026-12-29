@@ -107,6 +107,9 @@ _CARGO_LONG_VALUE_OPTS = frozenset(
 _CARGO_SHORT_VALUE_OPTS = ("-F", "-j")
 _CARGO_GLOBAL_NO_VALUE_OPTS = frozenset({"--locked", "--verbose", "-v", "-vv", "--quiet", "-q"})
 _CARGO_GLOBAL_LONG_VALUE_OPTS = frozenset({"--color"})
+_LIBTEST_VALUE_OPTS = frozenset(
+    {"--test-threads", "--skip", "--logfile", "--format", "--color", "--shuffle-seed", "-Z"}
+)
 
 
 def resolve(argv: Sequence[str], cwd: Path, root: Path) -> Command:
@@ -339,6 +342,19 @@ def _classify_gradle(
     return Verdict(heavy=True, reason=f"heavy Gradle tasks: {', '.join(tasks)}", tasks=tuple(tasks))
 
 
+def _libtest_name(args: Sequence[str]) -> str | None:
+    """The first test name among the arguments that `cargo test` passes on after `--`."""
+    i = 0
+    while i < len(args):
+        if args[i] in _LIBTEST_VALUE_OPTS:
+            i += 2
+        elif args[i].startswith("-"):
+            i += 1
+        else:
+            return args[i]
+    return None
+
+
 def _classify_cargo(
     args: Sequence[str],
     repo: Repo,
@@ -367,6 +383,13 @@ def _classify_cargo(
         if arg == "--":
             if subcommand is None:
                 return Verdict(heavy=False, reason="no cargo subcommand specified", tasks=())
+            name = _libtest_name(args[i + 1 :]) if subcommand == "test" else None
+            if name is not None:
+                return Verdict(
+                    heavy=False,
+                    reason=f"test name {name!r} narrows cargo test",
+                    tasks=(subcommand,),
+                )
             break
 
         if subcommand is None:
