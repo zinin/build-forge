@@ -1,0 +1,535 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from remote_run import snapshot, worktree
+from remote_run.helper import (
+    FileLock,
+    Store,
+    NotStarted,
+    lay_out,
+    make_room,
+    probe,
+    remember,
+    reserve,
+)
+from tests.remote_fakes import Sandbox
+
+NOW = 1_800_000_000.0
+
+
+def _init_sub_origin(box: Sandbox, path: Path, files: dict[str, str]) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    box.git("init", "-q", cwd=path)
+    box.git("config", "user.name", "Test", cwd=path)
+    box.git("config", "user.email", "test@example.com", cwd=path)
+    box.git("config", "commit.gpgsign", "false", cwd=path)
+    for rel, text in files.items():
+        dest = path / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(text, encoding="utf-8")
+    box.git("add", "-A", cwd=path)
+    box.git("commit", "-qm", "sub base", cwd=path)
+    return path
+
+
+class TreeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.box = Sandbox()
+        self.addCleanup(self.box.close)
+
+        there_bin = self.box.there / "bin"
+        env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "HOME": str(self.box.there),
+                "PATH": f"{there_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+            },
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
+        self._held_locks: list[FileLock] = []
+        self.addCleanup(self._release_locks)
+
+        self.remote_root = self.box.there / "cache"
+        self.snap_store = self.box.here / "snap-store"
+        self.keep: tuple[str, ...] = ("build", ".gradle", ".kotlin", "target")
+
+        wt = worktree.find(self.box.repo)
+        assert wt is not None
+        self.repo_slug, self.tree_slug = worktree.names(wt)
+        self._current_store = Store(str(self.remote_root), self.repo_slug, self.tree_slug)
+        self.tree = Path(self._current_store.tree_dir)
+
+    def _release_locks(self) -> None:
+        for lock in reversed(self._held_locks):
+            try:
+                lock.release()
+            except OSError:
+                pass
+        self._held_locks.clear()
+
+    def _hold(self, locks: list[FileLock]) -> list[FileLock]:
+        self._held_locks.extend(locks)
+        return locks
+
+    def store(self, tree: str, *, repo: str | None = None) -> Store:
+        return Store(str(self.remote_root), self.repo_slug if repo is None else repo, tree)
+
+    def unit(self, name: str) -> Path:
+        path = self.box.there / "units" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def lock_file(self, tree: str) -> Path:
+        path = self.remote_root / "locks" / f"tree-{self.repo_slug}-{tree}.lock"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def _add_submodule_lib(self) -> Path:
+        origin = _init_sub_origin(
+            self.box,
+            self.box.there / "lib-origin",
+            {"sub.txt": "base\n"},
+        )
+        self.box.git(
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            str(origin),
+            "lib",
+        )
+        self.box.git("commit", "-qm", "add lib")
+        return origin
+
+    def transfer(self, *, keep: tuple[str, ...] | None = None) -> str | None:
+        wt = worktree.find(self.box.repo)
+        assert wt is not None
+        repo_slug, tree_slug = worktree.names(wt)
+        self.repo_slug, self.tree_slug = repo_slug, tree_slug
+        st = Store(str(self.remote_root), repo_slug, tree_slug)
+        self._current_store = st
+        self.tree = Path(st.tree_dir)
+
+        snap = snapshot.take(wt, self.snap_store)
+        part_dicts: list[dict[str, str]] = []
+        for part in snap.parts:
+            bare_path = st.bare(part.path)
+            snapshot.push(part, self.snap_store, bare_path, tree_slug, timeout=20)
+            part_dicts.append({"path": part.path, "commit": part.commit, "head": part.head})
+        return lay_out(st, part_dicts, snap.absent, self.keep if keep is None else keep)
+
+    def files(
+        self,
+        root: Path,
+        *,
+        skip: str | tuple[str, ...] = ("build",),
+    ) -> dict[str, bytes]:
+        skip_names = {skip} if isinstance(skip, str) else set(skip)
+        skip_names.add(".git")
+        result: dict[str, bytes] = {}
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            dirnames[:] = sorted(d for d in dirnames if d not in skip_names)
+            for fname in sorted(filenames):
+                if fname in skip_names:
+                    continue
+                full = Path(dirpath) / fname
+                rel = full.relative_to(root).as_posix()
+                if full.is_symlink():
+                    result[rel] = os.readlink(full).encode("utf-8")
+                else:
+                    result[rel] = full.read_bytes()
+        return result
+
+    def nothing(self) -> None:
+        pass
+
+    def only_a_new_file(self) -> None:
+        self.box.write("brand-new.txt", "hello\n")
+
+    def edits_deletion_crlf_and_dirty_submodule(self) -> None:
+        new_file = self.box.repo / "brand-new.txt"
+        if new_file.exists():
+            new_file.unlink()
+        self.box.write("tracked.txt", "original\n")
+        self.box.write("gone.txt", "bye\n")
+        self.box.write("crlf.txt", "one\r\ntwo\r\n")
+        self.box.git("add", "tracked.txt", "gone.txt", "crlf.txt")
+        self.box.git("commit", "-qm", "add base files")
+        self._add_submodule_lib()
+
+        self.box.write("tracked.txt", "edited\n")
+        (self.box.repo / "gone.txt").unlink()
+        self.box.write("crlf.txt", "three\r\nfour\r\n")
+        self.box.write("extra-crlf.txt", "five\r\nsix\r\n")
+        (self.box.repo / "lib" / "sub.txt").write_text("dirty\n", encoding="utf-8")
+        (self.box.repo / "lib" / "extra.txt").write_text("sub-new\n", encoding="utf-8")
+
+    def leave_traces(self) -> None:
+        self.box.write(".gitignore", "build/\n*.tmp\n")
+        self.box.git("add", ".gitignore")
+        self.box.git("commit", "-qm", "ignore tmp")
+        self.transfer()
+
+        # Edited tracked file in remote tree
+        (self.tree / "gradlew").write_text("corrupted\n", encoding="utf-8")
+        # Ignored stale file in remote tree
+        (self.tree / "stale.tmp").write_text("stale\n", encoding="utf-8")
+        # Nested git repository in remote tree
+        nested = self.tree / "nested-repo"
+        nested.mkdir(parents=True, exist_ok=True)
+        self.box.git("init", "-q", cwd=nested)
+        (nested / "inside.txt").write_text("nested\n", encoding="utf-8")
+        # Build cache that must stay
+        (self.tree / "build").mkdir(parents=True, exist_ok=True)
+        (self.tree / "build" / "cache").write_text("cached\n", encoding="utf-8")
+
+    def repository_above(self) -> Path:
+        above = self.box.there / "above"
+        above.mkdir(parents=True, exist_ok=True)
+        self.box.git("init", "-q", cwd=above)
+        self.box.git("config", "user.name", "Test", cwd=above)
+        self.box.git("config", "user.email", "test@example.com", cwd=above)
+        self.box.git("config", "commit.gpgsign", "false", cwd=above)
+        (above / "keep.txt").write_text("base\n", encoding="utf-8")
+        self.box.git("add", "keep.txt", cwd=above)
+        self.box.git("commit", "-qm", "above base", cwd=above)
+        (above / "keep.txt").write_text("edited-above\n", encoding="utf-8")
+        (above / "untracked-above.txt").write_text("new-above\n", encoding="utf-8")
+        self.remote_root = above / "cache"
+        return above
+
+    def assert_reserve(self, tree: str, word: str | None) -> None:
+        if word is None:
+            self._hold(reserve(self.store(tree), 2, f"u-{tree}", 0))
+            return
+        with self.assertRaisesRegex(NotStarted, word):
+            reserve(self.store(tree), 2, f"u-{tree}", 0)
+
+    def _populate_room_fixture(self) -> None:
+        ages = {"8d": 8 * 86400, "2d": 2 * 86400, "1d": 1 * 86400, "current": 0}
+        wt = worktree.find(self.box.repo)
+        assert wt is not None
+        snap = snapshot.take(wt, self.snap_store)
+        for name, age in ages.items():
+            st = self.store(name)
+            bare_path = st.bare("")
+            snapshot.push(snap.parts[0], self.snap_store, bare_path, name, timeout=20)
+            Path(st.tree_dir).mkdir(parents=True, exist_ok=True)
+            (Path(st.tree_dir) / "data.bin").write_bytes(b"x" * 4096)
+            remember(st, str(self.box.repo), NOW - age)
+            # Ensure lock file exists for every folder
+            lock_p = self.lock_file(name)
+            lock_p.touch()
+
+        # Lock "2d" so it is busy
+        busy = FileLock(str(self.lock_file("2d")))
+        self.assertTrue(busy.acquire(wait=0))
+        self._hold([busy])
+
+    def folders(self, *, repo: str | None = None) -> list[str]:
+        trees_dir = self.remote_root / (self.repo_slug if repo is None else repo) / "trees"
+        if not trees_dir.exists():
+            return []
+        return sorted(p.name for p in trees_dir.iterdir() if p.is_dir())
+
+    def snapshot_refs(self, *, repo: str | None = None, part: str = "") -> list[str]:
+        st = self.store("current", repo=repo)
+        bare_path = Path(st.bare(part))
+        out = self.box.git("for-each-ref", "--format=%(refname)", "refs/snapshots/", cwd=bare_path)
+        prefix = "refs/snapshots/"
+        return sorted(
+            line[len(prefix) :] for line in out.splitlines() if line.startswith(prefix)
+        )
+
+    # --- 9 required tests from the brief ---
+
+    def test_status_and_version_are_the_same_as_here(self) -> None:
+        for prepare in (
+            self.nothing,
+            self.only_a_new_file,
+            self.edits_deletion_crlf_and_dirty_submodule,
+        ):
+            with self.subTest(state=prepare.__name__):
+                prepare()
+                self.transfer()
+                self.assertEqual(self.files(self.tree), self.files(self.box.repo))
+                for command in (
+                    ["status", "--porcelain"],
+                    ["describe", "--tags", "--dirty"],
+                    ["rev-parse", "HEAD"],
+                ):
+                    self.assertEqual(
+                        self.box.git(*command, cwd=self.tree),
+                        self.box.git(*command),
+                    )
+                if (self.box.repo / "lib").is_dir():
+                    self.assertEqual(
+                        self.box.git("status", "--porcelain", cwd=self.tree / "lib"),
+                        self.box.git("status", "--porcelain", cwd=self.box.repo / "lib"),
+                    )
+
+    def test_leftovers_go_and_caches_stay(self) -> None:
+        self.transfer()
+        self.leave_traces()
+        self.transfer()
+        self.assertEqual(self.files(self.tree), self.files(self.box.repo))
+        self.assertTrue((self.tree / "build/cache").exists())
+
+    def test_file_unchanged_between_runs_keeps_its_time(self) -> None:
+        self.box.write("a", "edited")
+        self.transfer()
+        before = (self.tree / "a").stat().st_mtime_ns
+        time.sleep(0.02)
+        self.box.write("b", "edited")
+        self.transfer()
+        self.assertEqual((self.tree / "a").stat().st_mtime_ns, before)
+
+    def test_interrupted_transfer_heals_itself(self) -> None:
+        self.transfer()
+        (self.tree / "build").mkdir(exist_ok=True)
+        (self.tree / "build/cache").touch()
+        (self.tree / ".git/index.lock").touch()
+        self.assertIsNone(self.transfer())
+        self.assertTrue((self.tree / "build/cache").exists())
+        (self.tree / ".git/HEAD").unlink()
+        self.assertIsNotNone(self.transfer())
+        self.assertEqual(self.files(self.tree), self.files(self.box.repo))
+
+    def test_damaged_folder_never_reaches_a_repository_above(self) -> None:
+        above = self.repository_above()
+        before = self.files(above, skip="cache")
+        self.transfer()
+        (self.tree / ".git/HEAD").unlink()
+        self.transfer()
+        self.assertEqual(self.files(above, skip="cache"), before)
+
+    def test_submodule_dropped_here_disappears_there(self) -> None:
+        self._add_submodule_lib()
+        self.transfer()
+        self.assertTrue((self.tree / "lib" / "sub.txt").exists())
+        self.box.git("submodule", "deinit", "-f", "lib")
+        self.transfer()
+        self.assertEqual(os.listdir(self.tree / "lib"), [])
+
+    def test_one_worktree_one_run(self) -> None:
+        self._hold(reserve(self.store("a"), 2, "u1", 0))
+        for tree, word in (("a", "worktree"), ("b", None), ("c", "slot")):
+            with self.subTest(tree=tree):
+                self.assert_reserve(tree, word)
+
+    def test_waits_until_the_previous_service_is_gone(self) -> None:
+        self.unit("old").touch()
+        self.lock_file("a").write_text("old", encoding="utf-8")
+        with self.assertRaisesRegex(NotStarted, "previous run"):
+            reserve(self.store("a"), 1, "new", 0.3)
+        # Lock file must still record "old" after refusal
+        self.assertEqual(self.lock_file("a").read_text(encoding="utf-8").strip(), "old")
+        self.unit("old").unlink()
+        locks = self._hold(reserve(self.store("a"), 1, "new", 0.3))
+        self.assertEqual(len(locks), 2)
+        for lock in locks:
+            self.assertEqual(lock.read().strip(), "new")
+
+    def test_old_folders_go_first_and_busy_ones_stay(self) -> None:
+        self._populate_room_fixture()
+        make_room(self.store("current"), 0, NOW)
+        self.assertEqual(self.folders(), ["1d", "2d", "current"])
+        self.assertFalse((self.remote_root / self.repo_slug / "trees" / "8d.json").exists())
+        self.assertFalse(self.lock_file("8d").exists())
+
+        with self.assertRaisesRegex(NotStarted, "disk"):
+            make_room(self.store("current"), 10**18, NOW)
+        self.assertEqual(
+            (self.folders(), self.snapshot_refs()),
+            (["2d", "current"], ["2d", "current"]),
+        )
+        self.assertFalse((self.remote_root / self.repo_slug / "trees" / "1d.json").exists())
+        self.assertFalse(self.lock_file("1d").exists())
+
+    # --- Additional edge-case tests ---
+
+    def test_bare_config_and_idempotency(self) -> None:
+        st = self.store("t1")
+        root_bare = Path(st.bare(""))
+        sub_bare = Path(st.bare("lib"))
+        self.assertNotEqual(root_bare, sub_bare)
+        self.assertEqual(st.bare(""), str(root_bare))
+        for bare in (root_bare, sub_bare):
+            self.assertTrue((bare / "HEAD").is_file())
+            self.assertEqual(
+                self.box.git("config", "--get", "core.hooksPath", cwd=bare).strip(),
+                "/dev/null",
+            )
+            self.assertEqual(
+                self.box.git("config", "--get", "receive.autogc", cwd=bare).strip(),
+                "false",
+            )
+
+    def test_remember_writes_metadata_and_integrates_with_probe(self) -> None:
+        self.transfer()
+        st = self._current_store
+        remember(st, str(self.box.repo), NOW)
+        meta_path = self.remote_root / self.repo_slug / "trees" / f"{self.tree_slug}.json"
+        self.assertTrue(meta_path.is_file())
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        self.assertEqual(meta["path"], str(self.box.repo))
+        self.assertEqual(meta["used"], NOW)
+        self.assertIsInstance(meta["bytes"], int)
+        self.assertGreater(meta["bytes"], 0)
+
+        # Visible to probe() as reclaimable for another tree
+        other_probe = probe(
+            {
+                "root": str(self.remote_root),
+                "repo": self.repo_slug,
+                "tree": "other-tree",
+                "slots": 1,
+            }
+        )
+        self.assertAlmostEqual(
+            other_probe["reclaimable_gib"],
+            meta["bytes"] / float(1024**3),
+            places=9,
+        )
+
+    def test_reserve_waits_for_slot_unit_and_succeeds_when_it_exits_mid_wait(self) -> None:
+        slot_lock = self.remote_root / "locks" / "slot-0.lock"
+        slot_lock.parent.mkdir(parents=True, exist_ok=True)
+        slot_lock.write_text("prev-slot-unit", encoding="utf-8")
+        unit_file = self.unit("prev-slot-unit")
+        unit_file.touch()
+
+        def _stop_soon() -> None:
+            time.sleep(0.1)
+            unit_file.unlink()
+
+        t = threading.Thread(target=_stop_soon)
+        t.start()
+        try:
+            locks = self._hold(reserve(self.store("a"), 1, "u-next", 1.5))
+        finally:
+            t.join(timeout=2.0)
+        self.assertEqual([lk.read().strip() for lk in locks], ["u-next", "u-next"])
+
+    def test_lay_out_raises_not_started_when_rebuild_fails_and_rejects_escape(self) -> None:
+        st = self.store("broken")
+        st.bare("")
+        with self.assertRaises(NotStarted):
+            lay_out(
+                st,
+                [{"path": "", "commit": "0" * 40, "head": "0" * 40}],
+                [],
+                self.keep,
+            )
+
+        outside = self.box.there / "do-not-delete"
+        outside.mkdir()
+        (outside / "safe.txt").write_text("safe", encoding="utf-8")
+        with self.assertRaises(NotStarted):
+            lay_out(
+                st,
+                [{"path": "../escape", "commit": "0" * 40, "head": "0" * 40}],
+                [],
+                self.keep,
+            )
+        with self.assertRaises(NotStarted):
+            lay_out(
+                st,
+                [{"path": "", "commit": "0" * 40, "head": "0" * 40}],
+                ["../escape"],
+                self.keep,
+            )
+        self.assertTrue((outside / "safe.txt").exists())
+
+    def test_make_room_cleans_across_repos_and_submodule_bares(self) -> None:
+        self._add_submodule_lib()
+        wt = worktree.find(self.box.repo)
+        assert wt is not None
+        snap = snapshot.take(wt, self.snap_store)
+
+        other_repo = "other-repo-12345678"
+        old_store = self.store("ancient", repo=other_repo)
+        for part in snap.parts:
+            bare = old_store.bare(part.path)
+            snapshot.push(part, self.snap_store, bare, "ancient", timeout=20)
+        Path(old_store.tree_dir).mkdir(parents=True, exist_ok=True)
+        (Path(old_store.tree_dir) / "f").write_text("old", encoding="utf-8")
+        remember(old_store, "/some/other/repo", NOW - 9 * 86400)
+
+        make_room(self.store("current"), 0, NOW)
+        self.assertEqual(self.folders(repo=other_repo), [])
+        self.assertEqual(self.snapshot_refs(repo=other_repo, part=""), [])
+        self.assertEqual(self.snapshot_refs(repo=other_repo, part="lib"), [])
+
+    def test_lay_out_ignores_host_git_env_and_prunes_deleted_tags(self) -> None:
+        other = self.box.here / "unrelated-repo"
+        other.mkdir()
+        self.box.git("init", "-q", cwd=other)
+        (other / "x").write_text("x", encoding="utf-8")
+        self.box.git("add", "-A", cwd=other)
+        self.box.git("commit", "-qm", "other", cwd=other)
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "GIT_DIR": str(other / ".git"),
+                "GIT_INDEX_FILE": str(other / ".git" / "index"),
+                "GIT_WORK_TREE": str(other),
+            },
+        ):
+            self.assertIsNone(self.transfer())
+            self.assertEqual(
+                self.box.git("describe", "--tags", "--dirty", cwd=self.tree).strip(),
+                "v1",
+            )
+            self.box.git("tag", "-d", "v1")
+            self.assertIsNone(self.transfer())
+            self.assertEqual(self.box.git("tag", cwd=self.tree).strip(), "")
+
+    def test_reserve_treats_deactivating_and_activating_as_active(self) -> None:
+        self.lock_file("a").write_text("old", encoding="utf-8")
+        for state in ("activating", "deactivating", "reloading"):
+            with self.subTest(state=state):
+                fake_proc = mock.Mock(returncode=3, stdout=f"{state}\n".encode("utf-8"), stderr=b"")
+                with mock.patch("remote_run.helper.subprocess.run", return_value=fake_proc):
+                    with self.assertRaisesRegex(NotStarted, "previous run"):
+                        reserve(self.store("a"), 1, "new", 0.05)
+
+    def test_damaged_submodule_and_readonly_files_heal_on_retry(self) -> None:
+        self._add_submodule_lib()
+        self.assertIsNone(self.transfer())
+        # Break submodule .git/HEAD and make a file read-only inside tree
+        (self.tree / "lib" / ".git" / "HEAD").unlink()
+        ro_file = self.tree / "lib" / "sub.txt"
+        ro_file.chmod(0o444)
+        reason = self.transfer()
+        self.assertIsNotNone(reason)
+        self.assertEqual(self.files(self.tree), self.files(self.box.repo))
+
+    def test_store_rejects_unsafe_roots_and_slugs(self) -> None:
+        for bad_root in ("", "/", "~", str(self.box.there)):
+            with self.subTest(root=bad_root), self.assertRaises(ValueError):
+                Store(bad_root, "repo-1", "tree-1")
+        for bad_slug in ("", ".", "..", "a/b", "a\\b"):
+            with self.subTest(slug=bad_slug):
+                with self.assertRaises(ValueError):
+                    Store(str(self.remote_root), bad_slug, "tree-1")
+                with self.assertRaises(ValueError):
+                    Store(str(self.remote_root), "repo-1", bad_slug)
+
+
+if __name__ == "__main__":
+    unittest.main()

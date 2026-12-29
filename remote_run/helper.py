@@ -2,16 +2,20 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import functools
+import hashlib
 import json
 import math
 import os
 import re
+import shutil
+import stat
 import struct
 import subprocess
 import sys
 import threading
 import time
-from typing import Any, BinaryIO, Dict, Optional, Tuple
+from typing import Any, BinaryIO, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 
 class FileLock:
@@ -272,10 +276,14 @@ def _nearest_existing(path: str) -> str:
     return cur
 
 
+def _disk_free_bytes(root: str) -> int:
+    st = os.statvfs(_nearest_existing(root))
+    return int(st.f_bavail * st.f_frsize)
+
+
 def _disk_free_gib(root: str) -> float:
     try:
-        st = os.statvfs(_nearest_existing(root))
-        return (st.f_bavail * st.f_frsize) / float(1024 ** 3)
+        return _disk_free_bytes(root) / float(1024 ** 3)
     except OSError:
         return 0.0
 
@@ -422,6 +430,621 @@ def probe(request: dict) -> dict:
         "service_ok": _service_running(cmd_env),
         "git": _git_version(cmd_env),
     }
+
+
+class NotStarted(Exception):
+    pass
+
+
+class _LayoutError(Exception):
+    pass
+
+
+_TREE_MAX_AGE_SECONDS = 7 * 86400
+_FALLBACK_LOCAL_GIT_VARS: FrozenSet[str] = frozenset((
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_CONFIG",
+    "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_DIR", "GIT_GRAFT_FILE",
+    "GIT_IMPLICIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS",
+    "GIT_OBJECT_DIRECTORY", "GIT_PREFIX", "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE", "GIT_WORK_TREE",
+))
+
+
+def _validate_slug(name: str, label: str) -> str:
+    if (
+        not isinstance(name, str)
+        or not name
+        or name in (".", "..")
+        or any(ch in name for ch in ("/", "\\", "\x00"))
+    ):
+        raise ValueError(f"invalid {label} name: {name!r}")
+    return name
+
+
+def _check_within(child: str, parent: str, *, strict: bool) -> None:
+    if not parent or parent == os.path.sep:
+        raise ValueError(f"refusing unsafe base directory: {parent!r}")
+    try:
+        common = os.path.commonpath([parent, child])
+    except ValueError as exc:
+        raise ValueError(f"path {child!r} is outside {parent!r}") from exc
+    if common != parent or (strict and child == parent):
+        raise ValueError(f"path {child!r} is not inside {parent!r}")
+
+
+def _assert_strictly_inside(path: str, base: str) -> None:
+    abs_base = os.path.abspath(base)
+    abs_path = os.path.abspath(path)
+    _check_within(abs_path, abs_base, strict=True)
+    real_base = os.path.realpath(abs_base)
+    if os.path.islink(abs_path):
+        _check_within(os.path.realpath(os.path.dirname(abs_path)), real_base, strict=False)
+    else:
+        _check_within(os.path.realpath(abs_path), real_base, strict=True)
+
+
+def _safe_rmtree(path: str, *, within: str) -> None:
+    _assert_strictly_inside(path, within)
+    if not os.path.lexists(path):
+        return
+    if os.path.islink(path) or not os.path.isdir(path):
+        os.unlink(path)
+        return
+
+    abs_within = os.path.abspath(within)
+
+    def _retry_writable(func: Any, target: str, exc: BaseException) -> None:
+        if not isinstance(exc, PermissionError):
+            raise exc
+        for candidate in (os.path.dirname(target), target):
+            if not candidate or not os.path.lexists(candidate) or os.path.islink(candidate):
+                continue
+            try:
+                if os.path.commonpath([abs_within, os.path.abspath(candidate)]) != abs_within:
+                    continue
+                mode = os.lstat(candidate).st_mode
+                add = stat.S_IWUSR | stat.S_IRUSR | (stat.S_IXUSR if stat.S_ISDIR(mode) else 0)
+                os.chmod(candidate, mode | add)
+            except OSError:
+                pass
+        func(target)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_retry_writable)
+    else:
+        shutil.rmtree(path, onerror=lambda f, p, ei: _retry_writable(f, p, ei[1]))
+
+
+def _safe_unlink(path: str, *, within: str) -> None:
+    _assert_strictly_inside(path, within)
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def _safe_relpath_under(base: str, rel: str, *, allow_empty: bool = False) -> str:
+    if not isinstance(rel, str) or "\x00" in rel:
+        raise NotStarted(f"invalid relative path: {rel!r}")
+    if rel == "":
+        if allow_empty:
+            return os.path.abspath(base)
+        raise NotStarted("empty relative path is not allowed")
+    if os.path.isabs(rel) or rel.startswith("/") or "\\" in rel:
+        raise NotStarted(f"path escapes worktree: {rel!r}")
+    comps = rel.split("/")
+    if any(comp in ("", ".", "..", ".git") for comp in comps):
+        raise NotStarted(f"unsafe relative path component in {rel!r}")
+    target = os.path.abspath(os.path.join(base, *comps))
+    try:
+        _assert_strictly_inside(target, base)
+    except ValueError as exc:
+        raise NotStarted(str(exc)) from exc
+    cur = os.path.abspath(base)
+    for comp in comps[:-1]:
+        cur = os.path.join(cur, comp)
+        if os.path.islink(cur):
+            raise NotStarted(f"symlink in path {rel!r}: {cur}")
+    return target
+
+
+@functools.lru_cache(maxsize=1)
+def _local_git_env_vars() -> FrozenSet[str]:
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--local-env-vars"],
+            env=clean_env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return _FALLBACK_LOCAL_GIT_VARS
+    if proc.returncode != 0:
+        return frozenset()
+    return frozenset(line for line in proc.stdout.decode("utf-8", errors="replace").splitlines() if line)
+
+
+def _git_proc(args: Sequence[str], *, cwd: Optional[str] = None) -> subprocess.CompletedProcess:
+    strip = _local_git_env_vars()
+    env = {k: v for k, v in os.environ.items() if k not in strip}
+    return subprocess.run(
+        ["git", *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+    )
+
+
+def _run_git(args: Sequence[str], *, cwd: Optional[str] = None, label: str = "git") -> bytes:
+    try:
+        proc = _git_proc(args, cwd=cwd)
+    except OSError as exc:
+        raise _LayoutError(f"git {label} failed: {exc}") from exc
+    if proc.returncode != 0:
+        detail = (
+            proc.stderr.decode("utf-8", errors="replace").strip()
+            or proc.stdout.decode("utf-8", errors="replace").strip()
+            or f"exit {proc.returncode}"
+        )
+        raise _LayoutError(f"git {label} failed: {detail}")
+    return proc.stdout
+
+
+class Store:
+    def __init__(self, root: str, repo: str, tree: str) -> None:
+        raw_root = os.fspath(root)
+        if not raw_root:
+            raise ValueError("store root must not be empty")
+        expanded = os.path.abspath(os.path.expanduser(raw_root))
+        home_raw = os.path.expanduser("~")
+        home_abs = os.path.abspath(home_raw) if home_raw != "~" else ""
+        if not expanded or expanded == os.path.sep or (home_abs and expanded == home_abs):
+            raise ValueError(f"refusing unsafe store root: {root!r}")
+        self.root: str = expanded
+        self.repo: str = _validate_slug(repo, "repo")
+        self.tree: str = _validate_slug(tree, "tree")
+        self.locks_dir: str = os.path.join(self.root, "locks")
+        self.repo_dir: str = os.path.join(self.root, self.repo)
+        self.git_dir: str = os.path.join(self.repo_dir, "git")
+        self.trees_dir: str = os.path.join(self.repo_dir, "trees")
+        self.tree_dir: str = os.path.join(self.trees_dir, self.tree)
+        self.meta_path: str = os.path.join(self.trees_dir, f"{self.tree}.json")
+        self.tree_lock_path: str = os.path.join(self.locks_dir, f"tree-{self.repo}-{self.tree}.lock")
+
+    def slot_lock_path(self, index: int) -> str:
+        return os.path.join(self.locks_dir, f"slot-{index}.lock")
+
+    def bare_path(self, part: str) -> str:
+        if not part:
+            return os.path.join(self.git_dir, "root.git")
+        digest = hashlib.sha256(part.encode("utf-8", errors="surrogateescape")).hexdigest()
+        return os.path.join(self.git_dir, f"part-{digest}.git")
+
+    def bare(self, part: str) -> str:
+        path = self.bare_path(part)
+        _assert_strictly_inside(path, self.root)
+        if not (os.path.isfile(os.path.join(path, "HEAD")) and os.path.isdir(os.path.join(path, "objects"))):
+            os.makedirs(path, mode=0o700, exist_ok=True)
+            try:
+                _run_git(
+                    ["-c", "core.hooksPath=" + os.devnull, "-c", "init.templateDir=", "init", "--bare", "-q", path],
+                    label="init --bare",
+                )
+                _run_git(["--git-dir=" + path, "config", "core.hooksPath", os.devnull], label="config")
+                _run_git(["--git-dir=" + path, "config", "receive.autogc", "false"], label="config")
+            except _LayoutError as exc:
+                raise NotStarted(str(exc)) from exc
+        return path
+
+
+def _unit_is_active(unit: str, timeout: float = 5.0) -> bool:
+    try:
+        proc = subprocess.run(
+            ["systemctl", "--user", "is-active", "--", unit],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=max(0.2, min(5.0, timeout)), check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True
+    state = proc.stdout.decode("utf-8", errors="replace").strip()
+    return proc.returncode == 0 or state in ("active", "activating", "deactivating", "reloading")
+
+
+def _wait_units_inactive(units: Sequence[str], stop_wait: float) -> Optional[str]:
+    pending = list(units)
+    if not pending:
+        return None
+    deadline = time.monotonic() + max(0.0, stop_wait)
+    while True:
+        still_active = [
+            prev for prev in pending
+            if _unit_is_active(prev, timeout=max(0.5, deadline - time.monotonic()))
+        ]
+        if not still_active:
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return still_active[0]
+        pending = still_active
+        time.sleep(min(0.05, remaining))
+
+
+def reserve(store: Store, slots: int, unit: str, stop_wait: float) -> List[FileLock]:
+    tree_lock = FileLock(store.tree_lock_path)
+    if not tree_lock.acquire(wait=0):
+        raise NotStarted(f"worktree {store.tree} is busy")
+
+    slot_lock: Optional[FileLock] = None
+    try:
+        for idx in range(max(0, int(slots))):
+            candidate = FileLock(store.slot_lock_path(idx))
+            if candidate.acquire(wait=0):
+                slot_lock = candidate
+                break
+        if slot_lock is None:
+            raise NotStarted("no free slot on this machine")
+
+        prev_units: List[str] = []
+        for lock in (tree_lock, slot_lock):
+            prev = lock.read().strip()
+            if prev and prev != unit and prev not in prev_units:
+                prev_units.append(prev)
+
+        still_running = _wait_units_inactive(prev_units, stop_wait)
+        if still_running is not None:
+            raise NotStarted(f"previous run ({still_running}) is still active after {stop_wait:g} s")
+
+        tree_lock.write(unit)
+        slot_lock.write(unit)
+        return [tree_lock, slot_lock]
+    except BaseException:
+        if slot_lock is not None:
+            slot_lock.release()
+        tree_lock.release()
+        raise
+
+
+def _iter_bare_repos(git_root: str) -> List[str]:
+    if not os.path.isdir(git_root) or os.path.islink(git_root):
+        return []
+    found: List[str] = []
+    for dirpath, dirnames, filenames in os.walk(git_root, followlinks=False):
+        if "HEAD" in filenames and "objects" in dirnames:
+            found.append(dirpath)
+            dirnames[:] = []
+            continue
+        dirnames[:] = [d for d in sorted(dirnames) if not os.path.islink(os.path.join(dirpath, d))]
+    return found
+
+
+def _delete_snapshot_refs(repo_dir: str, tree_name: str, within: str) -> Set[str]:
+    touched: Set[str] = set()
+    git_root = os.path.join(repo_dir, "git")
+    if not os.path.isdir(git_root) or os.path.islink(git_root):
+        return touched
+    _assert_strictly_inside(git_root, within)
+    ref = f"refs/snapshots/{tree_name}"
+    for bare_dir in _iter_bare_repos(git_root):
+        _assert_strictly_inside(bare_dir, within)
+        if _git_proc(["--git-dir=" + bare_dir, "show-ref", "--verify", "-q", ref]).returncode == 0:
+            if _git_proc(["--git-dir=" + bare_dir, "update-ref", "-d", ref]).returncode == 0:
+                touched.add(bare_dir)
+    return touched
+
+
+def _gc_auto_bares(bares: Set[str], within: str) -> None:
+    for bare_dir in sorted(bares):
+        try:
+            _assert_strictly_inside(bare_dir, within)
+        except ValueError:
+            continue
+        if os.path.isdir(bare_dir):
+            _git_proc(["--git-dir=" + bare_dir, "gc", "--auto", "-q"])
+
+
+def _read_tree_used(meta_path: str) -> float:
+    try:
+        with open(meta_path, "r", encoding="utf-8") as fh:
+            meta = json.load(fh)
+        if isinstance(meta, dict):
+            raw_used = meta.get("used")
+            if isinstance(raw_used, (int, float)) and not isinstance(raw_used, bool) and math.isfinite(raw_used):
+                return float(raw_used)
+    except (OSError, ValueError):
+        pass
+    try:
+        return float(os.lstat(meta_path).st_mtime)
+    except OSError:
+        return 0.0
+
+
+def _delete_tree_entry(store: Store, repo_name: str, tree_name: str, tree_dir: str, meta_path: str, lock_path: str) -> Set[str]:
+    lock = FileLock(lock_path)
+    if not lock.acquire(wait=0):
+        return set()
+    removed = False
+    try:
+        _safe_rmtree(tree_dir, within=store.root)
+        touched = _delete_snapshot_refs(os.path.join(store.root, repo_name), tree_name, store.root)
+        _safe_unlink(meta_path, within=store.root)
+        removed = True
+        return touched
+    finally:
+        lock.release(remove=removed)
+
+
+def make_room(store: Store, min_free_bytes: int, now: float) -> None:
+    candidates: List[Tuple[float, str, str, str, str, str]] = []
+    if os.path.isdir(store.root) and not os.path.islink(store.root):
+        try:
+            repo_entries = sorted(os.listdir(store.root))
+        except OSError:
+            repo_entries = []
+        for repo_name in repo_entries:
+            if repo_name in ("locks", ".", ".."):
+                continue
+            repo_dir = os.path.join(store.root, repo_name)
+            trees_dir = os.path.join(repo_dir, "trees")
+            if os.path.islink(repo_dir) or os.path.islink(trees_dir) or not os.path.isdir(trees_dir):
+                continue
+            try:
+                files = sorted(os.listdir(trees_dir))
+            except OSError:
+                continue
+            for fname in files:
+                if not fname.endswith(".json"):
+                    continue
+                tree_name = fname[:-5]
+                if not tree_name or tree_name in (".", "..") or (repo_name == store.repo and tree_name == store.tree):
+                    continue
+                meta_path = os.path.join(trees_dir, fname)
+                if os.path.islink(meta_path) or not os.path.isfile(meta_path):
+                    continue
+                candidates.append((
+                    _read_tree_used(meta_path),
+                    repo_name,
+                    tree_name,
+                    os.path.join(trees_dir, tree_name),
+                    meta_path,
+                    os.path.join(store.locks_dir, f"tree-{repo_name}-{tree_name}.lock"),
+                ))
+
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+
+    remaining: List[Tuple[float, str, str, str, str, str]] = []
+    touched: Set[str] = set()
+    for entry in candidates:
+        if now - entry[0] > _TREE_MAX_AGE_SECONDS:
+            touched.update(_delete_tree_entry(store, *entry[1:]))
+        else:
+            remaining.append(entry)
+    _gc_auto_bares(touched, store.root)
+
+    touched2: Set[str] = set()
+    try:
+        if min_free_bytes > 0:
+            for entry in remaining:
+                if _disk_free_bytes(store.root) >= min_free_bytes:
+                    break
+                touched2.update(_delete_tree_entry(store, *entry[1:]))
+        _gc_auto_bares(touched2, store.root)
+        free = _disk_free_bytes(store.root)
+    except OSError as exc:
+        raise NotStarted(f"cannot check free disk space in {store.root}: {exc}") from exc
+    if free < min_free_bytes:
+        raise NotStarted(
+            f"not enough free disk space in {store.root}: "
+            f"{free / float(1024 ** 3):.1f} GiB free, need {min_free_bytes / float(1024 ** 3):.1f} GiB"
+        )
+
+
+def _write_alternates(git_dir: str, bare_objects: str) -> None:
+    objects_dir = os.path.join(git_dir, "objects")
+    if not os.path.isdir(objects_dir):
+        return
+    info_dir = os.path.join(objects_dir, "info")
+    os.makedirs(info_dir, exist_ok=True)
+    alt_path = os.path.join(info_dir, "alternates")
+    if bare_objects.startswith(("#", '"')) or any(ch in bare_objects for ch in ('"', "\\", "\n")):
+        escaped = bare_objects.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+        expected = f'"{escaped}"\n'
+    else:
+        expected = bare_objects + "\n"
+    try:
+        with open(alt_path, "r", encoding="utf-8", errors="surrogateescape") as fh:
+            if fh.read() == expected:
+                return
+    except OSError:
+        pass
+    with open(alt_path, "w", encoding="utf-8", errors="surrogateescape") as fh:
+        fh.write(expected)
+
+
+def _remove_stale_git_locks(git_dir: str, *, within: str) -> None:
+    _assert_strictly_inside(git_dir, within)
+    dirs: List[str] = [git_dir]
+    refs_dir = os.path.join(git_dir, "refs")
+    if os.path.isdir(refs_dir) and not os.path.islink(refs_dir):
+        for dirpath, dirnames, _files in os.walk(refs_dir, followlinks=False):
+            dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
+            dirs.append(dirpath)
+    for directory in dirs:
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            continue
+        for name in names:
+            if name.endswith(".lock"):
+                lock_file = os.path.join(directory, name)
+                if os.path.isfile(lock_file) and not os.path.islink(lock_file):
+                    _safe_unlink(lock_file, within=within)
+
+
+def _git_base_args(part_dir: str, git_dir: str, empty_tree: str) -> List[str]:
+    return [
+        "--git-dir=" + git_dir, "--work-tree=" + part_dir, "-C", part_dir,
+        "--attr-source=" + empty_tree,
+        "-c", "core.autocrlf=false", "-c", "core.attributesFile=" + os.devnull,
+        "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
+        "-c", "submodule.recurse=false", "-c", "gc.auto=0",
+    ]
+
+
+def _lay_out_once(
+    store: Store,
+    validated_parts: Sequence[Tuple[str, str, str]],
+    validated_absent: Sequence[str],
+    clean_excludes: Sequence[str],
+) -> None:
+    os.makedirs(store.trees_dir, mode=0o700, exist_ok=True)
+    if os.path.islink(store.tree_dir):
+        raise _LayoutError("worktree directory is a symlink")
+    laid_out: List[Tuple[str, str, str, str, str, str]] = []
+
+    for part_rel, commit, head in validated_parts:
+        part_dir = _safe_relpath_under(store.tree_dir, part_rel, allow_empty=True)
+        git_dir = os.path.join(part_dir, ".git")
+        bare_path = store.bare(part_rel)
+
+        if os.path.islink(git_dir) or (os.path.lexists(git_dir) and not os.path.isdir(git_dir)):
+            raise _LayoutError(f"corrupted .git entry in {part_rel or 'root'}")
+
+        if not os.path.isdir(git_dir):
+            os.makedirs(part_dir, exist_ok=True)
+            _run_git(
+                ["-c", "core.hooksPath=" + os.devnull, "-c", "init.templateDir=", "init", "-q", part_dir],
+                label="init",
+            )
+            _run_git(["--git-dir=" + git_dir, "config", "core.autocrlf", "false"], label="config")
+
+        _write_alternates(git_dir, os.path.join(bare_path, "objects"))
+        _remove_stale_git_locks(git_dir, within=store.root)
+        empty_tree = _run_git(["--git-dir=" + git_dir, "hash-object", "-t", "tree", os.devnull], cwd=part_dir, label="hash-object").decode("ascii").strip()
+        g = _git_base_args(part_dir, git_dir, empty_tree)
+
+        _run_git([*g, "fetch", "-q", "--force", "--prune", "--no-write-fetch-head", bare_path, "+refs/tags/*:refs/tags/*"], cwd=part_dir, label="fetch")
+        if _git_proc([*g, "rev-parse", "--verify", "-q", "refs/remote-run/snapshot^{commit}"], cwd=part_dir).returncode == 0:
+            _run_git([*g, "reset", "-q", "--mixed", "refs/remote-run/snapshot"], cwd=part_dir, label="reset")
+
+        _run_git([*g, "checkout", "-q", "--force", "--detach", commit], cwd=part_dir, label="checkout")
+        _run_git([*g, "update-ref", "refs/remote-run/snapshot", commit], cwd=part_dir, label="update-ref")
+
+        clean_args = [*g, "clean", "-ffdxq"]
+        for exc_pat in clean_excludes:
+            clean_args.extend(["-e", exc_pat])
+        _run_git(clean_args, cwd=part_dir, label="clean")
+        laid_out.append((part_rel, part_dir, git_dir, commit, head, empty_tree))
+
+    for rel in validated_absent:
+        target = _safe_relpath_under(store.tree_dir, rel, allow_empty=False)
+        _safe_rmtree(target, within=store.tree_dir)
+        os.makedirs(target, exist_ok=True)
+
+    for part_rel, part_dir, git_dir, commit, _head, empty_tree in laid_out:
+        g = _git_base_args(part_dir, git_dir, empty_tree)
+        label = part_rel or "root"
+        actual_head = _run_git([*g, "rev-parse", "--verify", "HEAD"], cwd=part_dir, label="rev-parse").decode("ascii").strip()
+        if actual_head != commit:
+            raise _LayoutError(f"HEAD mismatch in {label}: expected {commit}, got {actual_head}")
+        status = _run_git([*g, "status", "--porcelain", "--ignore-submodules=none"], cwd=part_dir, label="status").decode("utf-8", errors="replace")
+        if status.strip():
+            raise _LayoutError(f"worktree not clean after layout in {label}: {status.strip()[:200]}")
+
+    for _part_rel, part_dir, git_dir, _commit, head, empty_tree in laid_out:
+        _run_git([*_git_base_args(part_dir, git_dir, empty_tree), "reset", "-q", "--mixed", head], cwd=part_dir, label="reset")
+
+
+def lay_out(
+    store: Store,
+    parts: Sequence[dict],
+    absent: Sequence[str],
+    keep: Sequence[str],
+) -> Optional[str]:
+    if not parts:
+        raise NotStarted("no snapshot parts to lay out")
+
+    validated_parts: List[Tuple[str, str, str]] = []
+    for raw in parts:
+        if not isinstance(raw, dict):
+            raise NotStarted("invalid snapshot part entry")
+        part_rel, commit, head = raw.get("path"), raw.get("commit"), raw.get("head")
+        if not isinstance(part_rel, str):
+            raise NotStarted(f"invalid part path: {part_rel!r}")
+        if not isinstance(commit, str) or not commit or not isinstance(head, str) or not head:
+            raise NotStarted(f"missing commit or head for part {part_rel!r}")
+        _safe_relpath_under(store.tree_dir, part_rel, allow_empty=True)
+        validated_parts.append((part_rel, commit, head))
+
+    validated_absent = [rel for rel in absent if _safe_relpath_under(store.tree_dir, rel, allow_empty=False)]
+    clean_excludes = [str(name).rstrip("/") + "/" for name in keep if str(name).rstrip("/")]
+
+    first_error: Optional[str] = None
+    for attempt in (1, 2):
+        try:
+            _lay_out_once(store, validated_parts, validated_absent, clean_excludes)
+            return first_error
+        except (_LayoutError, OSError) as exc:
+            reason = str(exc).strip() or "layout failed"
+            if attempt == 1:
+                first_error = reason
+                _safe_rmtree(store.tree_dir, within=store.root)
+            else:
+                raise NotStarted(reason) from exc
+    return first_error
+
+
+def _tree_size_bytes(tree_dir: str) -> int:
+    if not os.path.lexists(tree_dir):
+        return 0
+    try:
+        st = os.lstat(tree_dir)
+    except OSError:
+        return 0
+    if not stat.S_ISDIR(st.st_mode):
+        return st.st_size
+    total = 0
+    stack = [tree_dir]
+    while stack:
+        try:
+            with os.scandir(stack.pop()) as it:
+                for entry in it:
+                    try:
+                        est = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    total += est.st_size
+                    if stat.S_ISDIR(est.st_mode):
+                        stack.append(entry.path)
+        except OSError:
+            continue
+    return total
+
+
+def remember(store: Store, source: str, now: float) -> None:
+    os.makedirs(store.trees_dir, mode=0o700, exist_ok=True)
+    payload = (
+        json.dumps({"path": os.fspath(source), "used": now, "bytes": _tree_size_bytes(store.tree_dir)}, separators=(",", ":"))
+        + "\n"
+    ).encode("utf-8")
+    tmp_path = os.path.join(store.trees_dir, f".{store.tree}.tmp.{os.getpid()}.{os.urandom(4).hex()}")
+    fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_CLOEXEC, 0o600)
+    try:
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_path, store.meta_path)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def main() -> None:
