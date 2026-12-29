@@ -2,7 +2,7 @@
 
 All notable changes to build-forge will be documented here.
 
-## [Unreleased]
+## [0.6.0] - 2026-12-30
 
 ### Added
 - **`repos` in the `[[machine]]` table of `remote.toml`:** limits a machine to the listed repositories, for a machine that lacks the JDK, Docker, or memory another project needs. `remote-run` skips such a machine for other repositories without contacting it and names the reason, `--on` refuses with exit code `75`, `remote-run status` shows the limit, and a path that no `[[repo]]` has is a config error.
