@@ -742,11 +742,22 @@ class TreeTests(unittest.TestCase):
         gitconfig.write_text("[status]\n\tshowUntrackedFiles = no\n", encoding="utf-8")
         with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(gitconfig)}):
             self.assertIsNone(self.transfer())
-            (self.tree / "extra-keep").mkdir(exist_ok=True)
-            (self.tree / "extra-keep" / "leftover.txt").write_text("unignored", encoding="utf-8")
-            reason = self.transfer(keep=("extra-keep",))
+            real_run_git = helper._run_git
+            injected = False
+
+            def _inject_after_clean(*args: object, **kwargs: object) -> bytes:
+                nonlocal injected
+                out = real_run_git(*args, **kwargs)  # type: ignore[arg-type]
+                if not injected and kwargs.get("label") == "clean":
+                    injected = True
+                    (self.tree / "stray-outside-keep.txt").write_text("stray", encoding="utf-8")
+                return out
+
+            with mock.patch.object(helper, "_run_git", side_effect=_inject_after_clean):
+                reason = self.transfer()
+            self.assertTrue(injected)
             self.assertIsNotNone(reason)
-            self.assertFalse((self.tree / "extra-keep").exists())
+            self.assertFalse((self.tree / "stray-outside-keep.txt").exists())
 
     def test_symlinked_store_root_allowed_for_safe_target_and_rejected_for_unsafe(self) -> None:
         home_link = self.box.there / "home-link"
@@ -1055,6 +1066,72 @@ class TreeTests(unittest.TestCase):
                         [],
                         self.keep,
                     )
+
+    def test_unignored_keep_directory_is_preserved_without_rebuild(self) -> None:
+        # .gitignore only ignores build/, NOT .kotlin/
+        self.assertIsNone(self.transfer())
+        (self.tree / ".kotlin").mkdir(parents=True, exist_ok=True)
+        (self.tree / ".kotlin" / "cache.bin").write_text("kotlin-cache", encoding="utf-8")
+        (self.tree / "build").mkdir(parents=True, exist_ok=True)
+        (self.tree / "build" / "cache.bin").write_text("build-cache", encoding="utf-8")
+
+        # Second transfer preserves both .kotlin and build without rebuilding
+        self.assertIsNone(self.transfer())
+        self.assertEqual((self.tree / ".kotlin" / "cache.bin").read_text(encoding="utf-8"), "kotlin-cache")
+        self.assertEqual((self.tree / "build" / "cache.bin").read_text(encoding="utf-8"), "build-cache")
+        # Temporary exclude file is cleaned up and info/exclude is untouched
+        self.assertEqual(list((self.tree / ".git").glob("remote-run-keep-*.exclude")), [])
+        info_exclude = self.tree / ".git" / "info" / "exclude"
+        if info_exclude.exists():
+            self.assertNotIn(".kotlin/", info_exclude.read_text(encoding="utf-8"))
+
+    def test_untracked_outside_keep_and_modified_tracked_inside_keep_trigger_rebuild(self) -> None:
+        # 1. Untracked file outside keep triggers rebuild even if remote host's global excludesFile ignores it
+        global_excl = self.box.there / "global-ignore"
+        global_excl.write_text("stray.tmp\n", encoding="utf-8")
+        gitconfig = self.box.there / "global-excl.gitconfig"
+        gitconfig.write_text(f"[core]\n\texcludesFile = {global_excl}\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(gitconfig)}):
+            self.assertIsNone(self.transfer(keep=()))
+            real_run_git = helper._run_git
+            injected = False
+
+            def _inject_stray(*args: object, **kwargs: object) -> bytes:
+                nonlocal injected
+                out = real_run_git(*args, **kwargs)  # type: ignore[arg-type]
+                if not injected and kwargs.get("label") == "clean":
+                    injected = True
+                    (self.tree / "stray.tmp").write_text("leftover", encoding="utf-8")
+                return out
+
+            with mock.patch.object(helper, "_run_git", side_effect=_inject_stray):
+                reason = self.transfer(keep=())
+            self.assertTrue(injected)
+            self.assertIsNotNone(reason)
+            self.assertFalse((self.tree / "stray.tmp").exists())
+
+        # 2. Modified tracked file inside a keep directory still triggers rebuild
+        self.box.write("keep-dir/tracked.txt", "v1\n")
+        self.box.git("add", "keep-dir/tracked.txt")
+        self.box.git("commit", "-qm", "track file inside keep-dir")
+        self.assertIsNone(self.transfer(keep=("keep-dir",)))
+
+        real_run_git = helper._run_git
+        corrupted = False
+
+        def _corrupt_tracked_in_keep(*args: object, **kwargs: object) -> bytes:
+            nonlocal corrupted
+            out = real_run_git(*args, **kwargs)  # type: ignore[arg-type]
+            if not corrupted and kwargs.get("label") == "clean":
+                corrupted = True
+                (self.tree / "keep-dir" / "tracked.txt").write_text("corrupted\n", encoding="utf-8")
+            return out
+
+        with mock.patch.object(helper, "_run_git", side_effect=_corrupt_tracked_in_keep):
+            reason2 = self.transfer(keep=("keep-dir",))
+        self.assertTrue(corrupted)
+        self.assertIsNotNone(reason2)
+        self.assertEqual((self.tree / "keep-dir" / "tracked.txt").read_text(encoding="utf-8"), "v1\n")
 
 
 if __name__ == "__main__":

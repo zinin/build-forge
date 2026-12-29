@@ -1127,6 +1127,17 @@ def _remove_stale_git_locks(git_dir: str, *, within: str) -> None:
                     _safe_unlink(lock_file, within=within)
 
 
+def _sanitize_exclude_lines(patterns: Sequence[str]) -> List[str]:
+    lines: List[str] = []
+    for pat in patterns:
+        if not isinstance(pat, str) or not pat or any(ch in pat for ch in ("\x00", "\n", "\r")):
+            continue
+        if pat.startswith(("#", "!")):
+            pat = "\\" + pat
+        lines.append(pat)
+    return lines
+
+
 def _git_base_args(part_dir: str, git_dir: str, empty_tree: str) -> List[str]:
     return [
         "--git-dir=" + git_dir, "--work-tree=" + part_dir, "-C", part_dir,
@@ -1192,16 +1203,41 @@ def _lay_out_once(
         _safe_rmtree(target, within=store.tree_dir)
         os.makedirs(target, exist_ok=True)
 
+    exclude_lines = _sanitize_exclude_lines(clean_excludes)
     for part_rel, part_dir, git_dir, commit, _head, empty_tree, _added, _removed in laid_out:
         g = _git_base_args(part_dir, git_dir, empty_tree)
         label = part_rel or "root"
         actual_head = _run_git([*g, "rev-parse", "--verify", "HEAD"], cwd=part_dir, label="rev-parse", env=env).decode("ascii").strip()
         if actual_head != commit:
             raise _LayoutError(f"HEAD mismatch in {label}: expected {commit}, got {actual_head}")
-        status = _run_git(
-            [*g, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"],
-            cwd=part_dir, label="status", env=env,
-        ).decode("utf-8", errors="replace")
+        exclude_path: Optional[str] = None
+        try:
+            if exclude_lines:
+                exclude_path = os.path.join(
+                    git_dir, f"remote-run-keep-{os.getpid()}-{os.urandom(4).hex()}.exclude"
+                )
+                fd = os.open(exclude_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_CLOEXEC, 0o600)
+                try:
+                    data = ("\n".join(exclude_lines) + "\n").encode("utf-8", errors="surrogateescape")
+                    view = memoryview(data)
+                    written = 0
+                    while written < len(view):
+                        written += os.write(fd, view[written:])
+                finally:
+                    os.close(fd)
+                excludes_arg = ("-c", "core.excludesFile=" + exclude_path)
+            else:
+                excludes_arg = ("-c", "core.excludesFile=" + os.devnull)
+            status = _run_git(
+                [*g, *excludes_arg, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"],
+                cwd=part_dir, label="status", env=env,
+            ).decode("utf-8", errors="replace")
+        finally:
+            if exclude_path is not None:
+                try:
+                    os.unlink(exclude_path)
+                except FileNotFoundError:
+                    pass
         if status.strip():
             raise _LayoutError(f"worktree not clean after layout in {label}: {status.strip()[:200]}")
 
