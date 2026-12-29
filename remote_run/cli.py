@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
-from remote_run import commands, config, here, journal, machine, session, snapshot, worktree
+from remote_run import commands, config, here, hook, journal, machine, session, snapshot, worktree
 from remote_run.helper import FileLock, is_locked
 from remote_run.timing import Timing
 
@@ -282,6 +282,11 @@ def main(argv: Sequence[str] | None = None, *, timing: Timing = Timing()) -> int
 
     if args and args[0] == "status":
         return _status(args, timing=timing)
+
+    if args and args[0] == "hook":
+        if len(args) > 1:
+            return 1
+        return hook.run(sys.stdin, sys.stderr)
 
     if "--" not in args:
         _say(

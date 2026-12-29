@@ -190,11 +190,38 @@ class TestPluginStructure(unittest.TestCase):
             (REPO_ROOT / "claude-agents" / "build-runner.md").is_file(),
             "Referenced claude-agents/build-runner.md does not exist",
         )
+        self.assertEqual(
+            claude_manifest.get("hooks"),
+            "./claude-hooks/hooks.json",
+        )
+        hooks_path = REPO_ROOT / "claude-hooks" / "hooks.json"
+        self.assertTrue(
+            hooks_path.is_file(),
+            "Referenced claude-hooks/hooks.json does not exist",
+        )
+        hooks_config = json.loads(hooks_path.read_text(encoding="utf-8"))
+        pre_tool_use = hooks_config.get("hooks", {}).get("PreToolUse")
+        self.assertIsInstance(pre_tool_use, list)
+        self.assertGreaterEqual(len(pre_tool_use), 1)
+        bash_entries = [entry for entry in pre_tool_use if entry.get("matcher") == "Bash"]
+        self.assertEqual(len(bash_entries), 1, "Expected one PreToolUse Bash hook entry")
+        bash_hooks = bash_entries[0].get("hooks", [])
+        self.assertIsInstance(bash_hooks, list)
+        self.assertGreaterEqual(len(bash_hooks), 1)
+        self.assertEqual(bash_hooks[0].get("type"), "command")
+        self.assertEqual(bash_hooks[0].get("timeout"), 10)
+        self.assertIn("remote-run", bash_hooks[0].get("command", ""))
 
     def test_no_root_agents_dir(self):
         self.assertFalse(
             (REPO_ROOT / "agents").exists(),
             "Root agents/ directory must be removed for Antigravity compatibility",
+        )
+
+    def test_no_root_hooks_dir(self):
+        self.assertFalse(
+            (REPO_ROOT / "hooks").exists(),
+            "Root hooks/ directory must not exist for Antigravity compatibility",
         )
 
     def test_claude_agent_frontmatter_and_body_sync(self):

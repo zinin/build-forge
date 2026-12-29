@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"$HOME/.config/build-forge/remote.toml\" ] || exit 0; exec \"${CLAUDE_PLUGIN_ROOT}/bin/remote-run\" hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

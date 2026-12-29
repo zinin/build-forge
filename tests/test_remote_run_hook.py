@@ -1,0 +1,347 @@
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from remote_run import hook
+from tests.remote_fakes import REPO_ROOT, Sandbox
+
+STOPPED = [
+    "./gradlew build",
+    "cd app && ../gradlew build --console=plain",
+    "export JAVA_HOME=/x && ./gradlew check 2>&1 | tail -50",
+    "JAVA_HOME=/x timeout 1800 nice -n 10 ./gradlew test > out.log 2>&1",
+    'date -Is && ./gradlew build; echo "exit $?"',
+    "cargo test --workspace",
+]
+
+PASSED = [
+    "./gradlew test --tests A",
+    "remote-run -- ./gradlew build",
+    "remote-run --here -- ./gradlew build",
+    "herdr-review exclusive -- ./gradlew build",
+    "./gradlew build && ./gradlew check",
+    "for i in 1 2; do ./gradlew build; done",
+    "if true; then ./gradlew build; fi",
+    "sh -c './gradlew build'",
+    "echo './gradlew build'",
+    "cat <<EOF\n./gradlew build\nEOF",
+    "(cd app && ../gradlew build)",
+    "./gradlew build &",
+    "./gradlew $TASKS build",
+    "cd $DIR && ./gradlew build",
+    "ssh host ./gradlew build",
+    "git commit -m 'run ./gradlew build'",
+]
+
+
+class ParseTests(unittest.TestCase):
+    def test_simple_and_wrapped_calls(self) -> None:
+        cases = [
+            ("./gradlew build", hook.SimpleCall(None, ("./gradlew", "build"))),
+            (
+                "cd app && ../gradlew build --console=plain",
+                hook.SimpleCall("app", ("../gradlew", "build", "--console=plain")),
+            ),
+            (
+                "cd a && cd b && ../../gradlew build",
+                hook.SimpleCall("a/b", ("../../gradlew", "build")),
+            ),
+            (
+                "cd a && cd /abs/dir && ./gradlew build",
+                hook.SimpleCall("/abs/dir", ("./gradlew", "build")),
+            ),
+            (
+                "cd app && ../gradlew build && cd ..",
+                hook.SimpleCall("app", ("../gradlew", "build")),
+            ),
+            (
+                "export JAVA_HOME=/x && ./gradlew check 2>&1 | tail -50",
+                hook.SimpleCall(None, ("./gradlew", "check")),
+            ),
+            (
+                "export JAVA_HOME=/x\n./gradlew check",
+                hook.SimpleCall(None, ("./gradlew", "check")),
+            ),
+            (
+                "./gradlew build \\\n  --console=plain",
+                hook.SimpleCall(None, ("./gradlew", "build", "--console=plain")),
+            ),
+            (
+                "./gradlew build # comment\necho done",
+                hook.SimpleCall(None, ("./gradlew", "build")),
+            ),
+            (
+                "./gradlew build; echo done",
+                hook.SimpleCall(None, ("./gradlew", "build")),
+            ),
+            (
+                'echo ";" && ./gradlew build',
+                hook.SimpleCall(None, ("./gradlew", "build")),
+            ),
+            (
+                'echo "(" && ./gradlew build',
+                hook.SimpleCall(None, ("./gradlew", "build")),
+            ),
+            (
+                "./gradlew test --max-workers 4 > out.log 2>&1",
+                hook.SimpleCall(None, ("./gradlew", "test", "--max-workers", "4")),
+            ),
+            (
+                "JAVA_HOME=/x timeout 1800 nice -n 10 ./gradlew test > out.log 2>&1",
+                hook.SimpleCall(None, ("./gradlew", "test")),
+            ),
+            (
+                "timeout -k 10 -s TERM --foreground 30m nice --adjustment=5 time -p ./gradlew check &> all.log",
+                hook.SimpleCall(None, ("./gradlew", "check")),
+            ),
+            (
+                "time JAVA_HOME=/x ./gradlew build",
+                hook.SimpleCall(None, ("./gradlew", "build")),
+            ),
+            (
+                "2>&1 ./gradlew build >> log.txt",
+                hook.SimpleCall(None, ("./gradlew", "build")),
+            ),
+            (
+                "./gradlew build >| out.log &>> all.log < /dev/null",
+                hook.SimpleCall(None, ("./gradlew", "build")),
+            ),
+            (
+                "gradle build",
+                hook.SimpleCall(None, ("gradle", "build")),
+            ),
+            (
+                "cargo test --workspace",
+                hook.SimpleCall(None, ("cargo", "test", "--workspace")),
+            ),
+        ]
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(hook.parse(command), expected)
+
+    def test_rejected_forms_return_none(self) -> None:
+        rejected = [
+            "",
+            "   \n  ",
+            "# just a comment",
+            './gradlew "build',
+            "./gradlew build \\",
+            "(./gradlew build)",
+            "{ ./gradlew build; }",
+            "cat <(echo x) && ./gradlew build",
+            "./gradlew build &",
+            "./gradlew build &\n",
+            "cat <<EOF\n./gradlew build\nEOF",
+            "cat <<-EOF\n./gradlew build\nEOF",
+            "cat <<< './gradlew build'",
+            "if true; then ./gradlew build; fi",
+            "for x in a b; do ./gradlew build; done",
+            "while false; do ./gradlew build; done",
+            "until true; do ./gradlew build; done",
+            "case x in a) ./gradlew build ;; esac",
+            "select x in a; do ./gradlew build; done",
+            "function f { ./gradlew build; }",
+            "[[ -f gradlew ]] && ./gradlew build",
+            "sh -c './gradlew build'",
+            "/bin/bash -c './gradlew build'",
+            "zsh -c './gradlew build'",
+            "dash -c './gradlew build'",
+            "fish -c './gradlew build'",
+            "ssh host ./gradlew build",
+            "eval './gradlew build'",
+            "exec ./gradlew build",
+            "echo build | xargs ./gradlew",
+            "flock /tmp/build.lock ./gradlew build",
+            "remote-run -- ./gradlew build",
+            "/usr/local/bin/remote-run -- ./gradlew build",
+            "herdr-review exclusive -- ./gradlew build",
+            "pushd app && ../gradlew build",
+            "timeout 1800 sh -c './gradlew build'",
+            "timeout 1800 remote-run -- ./gradlew build",
+            "timeout --unknown 10 ./gradlew build",
+            "nice --unknown ./gradlew build",
+            "./gradlew $TASKS build",
+            './gradlew "$(echo build)"',
+            "./gradlew $(echo build)",
+            "./gradlew `echo build`",
+            "./$DIR/gradlew build",
+            "cd $DIR && ./gradlew build",
+            'cd "$DIR" && ./gradlew build',
+            "cd `pwd` && ./gradlew build",
+            "cd - && ./gradlew build",
+            "cd && ./gradlew build",
+            "cd a b && ./gradlew build",
+            "cd ~/app && ./gradlew build",
+            "cd app* && ./gradlew build",
+            "cd app || ./gradlew build",
+            "cd app | ./gradlew build",
+            "./gradlew build && ./gradlew check",
+            "./gradlew test --tests A && ./gradlew build",
+            "./gradlew build\ncargo test --workspace",
+            "./gradlew build >",
+            "./gradlew build > | tail -10",
+            "&& ./gradlew build",
+            "./gradlew build |",
+            "ls -la",
+            "echo './gradlew build'",
+            "git commit -m 'run ./gradlew build'",
+        ]
+        for command in rejected:
+            with self.subTest(command=command):
+                self.assertIsNone(hook.parse(command))
+
+
+class HookTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.box = Sandbox()
+        self.addCleanup(self.box.close)
+        self.box.config()
+        (self.box.repo / "app").mkdir(exist_ok=True)
+
+    def hook(self, command: str, *, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+        payload = json.dumps(
+            {
+                "cwd": str(self.box.repo if cwd is None else cwd),
+                "tool_input": {"command": command},
+            }
+        )
+        return self.box.run("hook", stdin=payload)
+
+    def registered(
+        self,
+        command: str,
+        *,
+        plugin_root: str | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        hooks_path = REPO_ROOT / "claude-hooks" / "hooks.json"
+        data = json.loads(hooks_path.read_text(encoding="utf-8"))
+        hook_cmd = data["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        payload = json.dumps(
+            {
+                "cwd": str(self.box.repo),
+                "tool_input": {"command": command},
+            }
+        )
+        env = {
+            "HOME": str(self.box.here),
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "LANG": "C.UTF-8",
+            "CLAUDE_PLUGIN_ROOT": str(REPO_ROOT) if plugin_root is None else plugin_root,
+        }
+        return subprocess.run(
+            ["sh", "-c", hook_cmd],
+            cwd=self.box.repo,
+            env=env,
+            input=payload,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+
+    # --- 4 prescribed tests from Task 10 brief ---
+
+    def test_tables(self) -> None:
+        for commands_list, code in ((STOPPED, 2), (PASSED, 0)):
+            for command in commands_list:
+                with self.subTest(command=command):
+                    result = self.hook(command)
+                    self.assertEqual(result.returncode, code)
+                    if code == 0:
+                        self.assertEqual(result.stderr, "")
+
+    def test_hint_says_where_to_put_it(self) -> None:
+        result = self.hook("./gradlew build")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(
+            'Insert "remote-run -- " right before the build command and repeat everything else unchanged',
+            result.stderr,
+        )
+        self.assertIn("remote-run --here -- ", result.stderr)
+        self.assertNotIn("remote-run: exit ", result.stderr)
+
+    def test_failure_of_the_hook_lets_the_command_through(self) -> None:
+        for bad_stdin in ("not json", "[1, 2]", "null", '"text"'):
+            with self.subTest(stdin=bad_stdin):
+                result = self.box.run("hook", stdin=bad_stdin)
+                self.assertEqual(result.returncode, 1)
+                self.assertNotIn("remote-run: exit ", result.stderr)
+
+    def test_command_from_hooks_json(self) -> None:
+        self.assertEqual(self.registered("./gradlew build").returncode, 2)
+        self.box.config_path.unlink()
+        r = self.registered("./gradlew build")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        # Without config the shell wrapper exits before invoking remote-run / Python
+        r_no_bin = self.registered("./gradlew build", plugin_root="/nonexistent-plugin-root")
+        self.assertEqual((r_no_bin.returncode, r_no_bin.stderr), (0, ""))
+
+    # --- Additional edge cases ---
+
+    def test_broken_config_passes_silently(self) -> None:
+        self.box.config_path.write_text("not valid toml = = =", encoding="utf-8")
+        result = self.hook("./gradlew build")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+
+    def test_missing_config_in_direct_hook_passes_silently(self) -> None:
+        self.box.config_path.unlink()
+        result = self.hook("./gradlew build")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+
+    def test_missing_fields_or_unconfigured_repo_pass_silently(self) -> None:
+        for payload in (
+            "{}",
+            json.dumps({"cwd": str(self.box.repo)}),
+            json.dumps({"cwd": str(self.box.repo), "tool_input": {}}),
+            json.dumps({"cwd": str(self.box.repo), "tool_input": {"command": ""}}),
+            json.dumps({"tool_input": {"command": "./gradlew build"}}),
+            json.dumps({"cwd": str(self.box.here / "missing"), "tool_input": {"command": "./gradlew build"}}),
+        ):
+            with self.subTest(payload=payload):
+                result = self.box.run("hook", stdin=payload)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+
+        # Outside any configured repo
+        outside = self.box.here / "outside"
+        outside.mkdir()
+        result = self.hook("cargo test --workspace", cwd=outside)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+
+        # Nonexistent cd target inside repo
+        result = self.hook("cd missing-subdir && ../gradlew build")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+
+    def test_local_if_and_refused_gradlew_pass_silently(self) -> None:
+        result = self.hook("./gradlew test -PgoldenWrite=true")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+
+        outside_gradlew = self.box.here / "gradlew"
+        outside_gradlew.write_text("#!/bin/sh\n", encoding="utf-8")
+        outside_gradlew.chmod(0o755)
+        result = self.hook("../gradlew build")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+
+    def test_unexpected_internal_error_returns_one(self) -> None:
+        payload = json.dumps(
+            {"cwd": str(self.box.repo), "tool_input": {"command": "./gradlew build"}}
+        )
+        stderr = io.StringIO()
+        with mock.patch("remote_run.hook.config.load", side_effect=RuntimeError("boom")):
+            code = hook.run(io.StringIO(payload), stderr)
+        self.assertEqual(code, 1)
+
+    def test_extra_cli_arg_returns_one_silently(self) -> None:
+        result = self.box.run("hook", "unexpected", stdin="{}")
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("remote-run: exit ", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
