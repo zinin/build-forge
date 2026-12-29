@@ -52,10 +52,13 @@ _EXCLUDED_CACHE_VARS = frozenset(
 _SECRET_WORDS = (
     "TOKEN",
     "PASSWORD",
+    "PASSWD",
+    "PASSPHRASE",
     "SECRET",
     "CREDENTIAL",
     "PRIVATE",
-    "API_KEY",
+    "APIKEY",
+    "ACCESSKEY",
 )
 
 
@@ -93,8 +96,10 @@ def _is_allowed_env(name: str) -> bool:
 
 
 def _is_secret_env(name: str) -> bool:
-    upper = name.upper()
-    return any(word in upper for word in _SECRET_WORDS)
+    normalized = name.upper().replace("_", "").replace("-", "")
+    if any(word in normalized for word in _SECRET_WORDS):
+        return True
+    return "SIGNING" in normalized and "KEY" in normalized
 
 
 def forwarded(

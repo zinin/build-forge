@@ -1202,5 +1202,31 @@ class SessionTests(unittest.TestCase):
                 self.assertIsNotNone(spawned[0].poll(), "stalled child process must be terminated")
 
 
+class SecretEnvFilterTests(unittest.TestCase):
+    def test_camelcase_and_signing_key_secrets_are_held_back_unless_explicit(self) -> None:
+        secrets = (
+            "ORG_GRADLE_PROJECT_apiKey",
+            "ORG_GRADLE_PROJECT_nvdApiKey",
+            "ORG_GRADLE_PROJECT_accessKey",
+            "ORG_GRADLE_PROJECT_signingInMemoryKey",
+            "ORG_GRADLE_PROJECT_signingKey",
+            "ORG_GRADLE_PROJECT_mavenPassphrase",
+            "ORG_GRADLE_PROJECT_dbPasswd",
+        )
+        non_secrets = (
+            "ORG_GRADLE_PROJECT_skipSigning",
+            "ORG_GRADLE_PROJECT_signingEnabled",
+        )
+        env = {name: f"val-{idx}" for idx, name in enumerate((*secrets, *non_secrets))}
+
+        values, held = session.forwarded(env, [])
+        self.assertEqual(set(values), set(non_secrets))
+        self.assertEqual(set(held), set(secrets))
+
+        values_explicit, held_explicit = session.forwarded(env, list(secrets))
+        self.assertEqual(set(values_explicit), set(env))
+        self.assertEqual(held_explicit, [])
+
+
 if __name__ == "__main__":
     unittest.main()
