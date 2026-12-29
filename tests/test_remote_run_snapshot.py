@@ -639,6 +639,84 @@ class SnapshotTests(unittest.TestCase):
                 snapshot.push(snap.parts[0], self.store, str(self.bare), "fail", timeout=20)
         self.assertEqual(always_attempts, 3)
 
+    def test_push_ignores_instead_of_and_push_instead_of_in_repo_and_global_config(self) -> None:
+        decoy = self._make_bare("decoy")
+        self.box.git("tag", "-a", "v2", "-m", "annotated tag")
+        self.box.write("safe.txt", "safe-bytes")
+
+        # Configure insteadOf / pushInsteadOf in both repository .git/config and GIT_CONFIG_GLOBAL
+        for key, value in (
+            (f"url.{decoy}.insteadOf", str(self.bare)),
+            (f"url.{decoy}.pushInsteadOf", str(self.bare)),
+            (f"url.{decoy}.insteadOf", "ssh://fakehost"),
+            (f"url.{decoy}.pushInsteadOf", "ssh://fakehost"),
+        ):
+            self.box.git("config", "--add", key, value)
+
+        global_cfg = self.box.here / "evil-global.gitconfig"
+        global_cfg.write_text(
+            f'[url "{decoy}"]\n'
+            f"\tinsteadOf = {self.bare}\n"
+            f"\tpushInsteadOf = {self.bare}\n"
+            "\tinsteadOf = ssh://fakehost\n"
+            "\tpushInsteadOf = ssh://fakehost\n",
+            encoding="utf-8",
+        )
+
+        fake_ssh = self.box.here / "fake_ssh_isolated.py"
+        fake_ssh.write_text(
+            "#!/usr/bin/env python3\n"
+            "import subprocess, sys\n"
+            "sys.exit(subprocess.call(['sh', '-c', sys.argv[-1]]))\n",
+            encoding="utf-8",
+        )
+        fake_ssh.chmod(0o755)
+
+        snap = self.take()
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(global_cfg)}):
+            snapshot.push(snap.parts[0], self.store, str(self.bare), "safe-local", timeout=20)
+            snapshot.push(
+                snap.parts[0],
+                self.store,
+                f"ssh://fakehost{self.bare}",
+                "safe-ssh",
+                ssh=(sys.executable, str(fake_ssh)),
+                timeout=20,
+            )
+
+        self.assertEqual(self.refs(decoy), [])
+        self.assertEqual(
+            self.refs(self.bare),
+            ["refs/snapshots/safe-local", "refs/snapshots/safe-ssh", "refs/tags/v1", "refs/tags/v2"],
+        )
+        self.assertEqual(
+            _read_bare_tree(self.box, self.bare, "refs/snapshots/safe-local")["safe.txt"],
+            b"safe-bytes",
+        )
+        self.assertEqual(
+            _read_bare_tree(self.box, self.bare, "refs/snapshots/safe-ssh")["safe.txt"],
+            b"safe-bytes",
+        )
+        self.assertEqual(list((self.store / "root").glob("push-*")), [])
+
+    def test_push_rejects_non_ssh_remote_protocols(self) -> None:
+        self.box.write("proto.txt", "ok")
+        snap = self.take()
+        pwned = self.box.here / "ext-pwned"
+
+        for url in (
+            "https://example.invalid/repo.git",
+            "http://example.invalid/repo.git",
+            f"file://{self.bare}",
+            f"ext::sh -c 'touch {pwned}'",
+        ):
+            with self.subTest(url=url):
+                with self.assertRaisesRegex(GitError, r"(?i)not allowed|disabled"):
+                    snapshot.push(snap.parts[0], self.store, url, "blocked", timeout=10)
+
+        self.assertFalse(pwned.exists())
+        self.assertEqual(self.refs(self.bare), [])
+
 
 if __name__ == "__main__":
     unittest.main()

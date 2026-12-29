@@ -4,6 +4,7 @@ import hashlib
 import os
 import shlex
 import stat
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -395,50 +396,112 @@ def push(
     if wt is None or wt.root != part.source.resolve():
         raise GitError(f"not a git worktree: {part.source}")
 
-    objects_dir = _part_dir(store, part.path) / "objects"
+    part_dir = _part_dir(store, part.path)
+    objects_dir = part_dir / "objects"
     objects_dir.mkdir(parents=True, exist_ok=True)
-    env: dict[str, str] = {
+
+    isolated_env: dict[str, str] = {
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+    }
+    obj_env: dict[str, str] = {
+        **isolated_env,
         "GIT_OBJECT_DIRECTORY": str(objects_dir),
         "GIT_ALTERNATE_OBJECT_DIRECTORIES": _alt_object_dir(wt.common_dir / "objects"),
     }
+    push_env: dict[str, str] = dict(obj_env)
     if ssh:
-        env["GIT_SSH_COMMAND"] = shlex.join(ssh)
+        push_env["GIT_SSH_COMMAND"] = shlex.join(ssh)
 
-    push_args = [
-        "--no-optional-locks",
-        "-c", "submodule.recurse=false",
-        "-c", "core.fsmonitor=false",
-        "-c", "push.gpgSign=false",
-        "push",
-        "-q",
-        "--force",
-        "--prune",
-        "--no-verify",
-        "--no-signed",
-        "--recurse-submodules=no",
-        url,
-        f"+{part.commit}:refs/snapshots/{tree}",
-        "+refs/tags/*:refs/tags/*",
-    ]
     deadline = time.monotonic() + max(0.0, timeout)
-    for attempt in range(len(_PUSH_RETRY_BACKOFFS) + 1):
-        call_timeout = timeout if attempt == 0 else max(0.0, deadline - time.monotonic())
-        try:
-            git(
-                push_args,
-                part.source,
-                env=env,
-                timeout=call_timeout,
-            )
-            return
-        except GitError as exc:
-            msg = str(exc).lower()
-            is_race = any(marker in msg for marker in _REF_RACE_MARKERS)
-            if attempt >= len(_PUSH_RETRY_BACKOFFS) or not is_race:
-                raise
-            left = deadline - time.monotonic()
-            if left <= 0:
-                raise
-            time.sleep(min(_PUSH_RETRY_BACKOFFS[attempt], left))
-            if deadline - time.monotonic() <= 0:
-                raise
+
+    def _remaining() -> float:
+        return max(0.0, deadline - time.monotonic())
+
+    with tempfile.TemporaryDirectory(prefix="push-", dir=part_dir) as push_tmp:
+        push_dir = Path(push_tmp)
+        git(
+            [
+                "-c", "init.templateDir=",
+                "-c", f"core.hooksPath={os.devnull}",
+                "init",
+                "--bare",
+                "-q",
+                str(push_dir),
+            ],
+            push_dir,
+            env=isolated_env,
+            timeout=_remaining(),
+        )
+
+        tags_raw = git(
+            [
+                "--no-optional-locks",
+                "for-each-ref",
+                "--format=%(refname)%00%(objectname)%00",
+                "refs/tags",
+            ],
+            part.source,
+            env=isolated_env,
+            timeout=_remaining(),
+        )
+        if tags_raw:
+            update_records: list[bytes] = []
+            for entry in tags_raw.split(b"\x00\n"):
+                if not entry:
+                    continue
+                refname_b, oid_b = entry.split(b"\x00", 1)
+                update_records.append(b"create " + refname_b + b"\x00" + oid_b + b"\x00")
+            if update_records:
+                git(
+                    [f"--git-dir={push_dir}", "update-ref", "--stdin", "-z"],
+                    push_dir,
+                    env=obj_env,
+                    input=b"".join(update_records),
+                    timeout=_remaining(),
+                )
+
+        protocol_args = (
+            ["-c", "protocol.allow=never", "-c", "protocol.file.allow=always"]
+            if os.path.isabs(url)
+            else ["-c", "protocol.allow=never", "-c", "protocol.ssh.allow=always"]
+        )
+        push_args = [
+            f"--git-dir={push_dir}",
+            "--no-optional-locks",
+            *protocol_args,
+            "-c", "submodule.recurse=false",
+            "-c", "core.fsmonitor=false",
+            "-c", "push.gpgSign=false",
+            "push",
+            "-q",
+            "--force",
+            "--prune",
+            "--no-verify",
+            "--no-signed",
+            "--recurse-submodules=no",
+            url,
+            f"+{part.commit}:refs/snapshots/{tree}",
+            "+refs/tags/*:refs/tags/*",
+        ]
+        for attempt in range(len(_PUSH_RETRY_BACKOFFS) + 1):
+            call_timeout = _remaining()
+            try:
+                git(
+                    push_args,
+                    push_dir,
+                    env=push_env,
+                    timeout=call_timeout,
+                )
+                return
+            except GitError as exc:
+                msg = str(exc).lower()
+                is_race = any(marker in msg for marker in _REF_RACE_MARKERS)
+                if attempt >= len(_PUSH_RETRY_BACKOFFS) or not is_race:
+                    raise
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise
+                time.sleep(min(_PUSH_RETRY_BACKOFFS[attempt], left))
+                if deadline - time.monotonic() <= 0:
+                    raise
