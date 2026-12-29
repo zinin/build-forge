@@ -12,10 +12,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from remote_run import helper, machine as machine_mod, snapshot, worktree
+from remote_run import config, helper, machine as machine_mod, reports, snapshot, worktree
 from remote_run.commands import Command
 from remote_run.config import Machine, Repo
-from remote_run.helper import Channel
+from remote_run.helper import Channel, FileLock
 from remote_run.snapshot import Snapshot
 from remote_run.timing import Timing
 from remote_run.worktree import GitError, Worktree
@@ -165,6 +165,55 @@ class _PathRewriter:
         tail = self._tail
         self._tail = b""
         return tail
+
+
+class _TarFrameStream(io.RawIOBase):
+    def __init__(self, recv: Callable[[], tuple[bytes, bytes] | None]) -> None:
+        self._recv = recv
+        self._buf = bytearray()
+        self._ended = False
+        self._error: str | None = None
+
+    @property
+    def ended(self) -> bool:
+        return self._ended
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Any) -> int:
+        if not self._buf:
+            if self._ended:
+                return 0
+            if self._error is not None:
+                raise OSError(self._error)
+            while True:
+                frame = self._recv()
+                if frame is None:
+                    self._error = "connection lost"
+                    raise OSError(self._error)
+                kind, payload = frame
+                if kind == b"T":
+                    if payload:
+                        self._buf.extend(payload)
+                        break
+                    continue
+                if kind == b"J":
+                    try:
+                        msg = json.loads(payload.decode("utf-8"))
+                    except (ValueError, UnicodeDecodeError):
+                        self._error = "invalid helper message during reports"
+                        raise OSError(self._error)
+                    if isinstance(msg, dict) and msg.get("type") == "end":
+                        self._ended = True
+                        return 0
+                    self._error = f"unexpected helper message: {msg.get('type')!r}" if isinstance(msg, dict) else "unexpected helper message"
+                    raise OSError(self._error)
+                continue
+        n = min(len(b), len(self._buf))
+        b[:n] = self._buf[:n]
+        del self._buf[:n]
+        return n
 
 
 def _write_bytes(stream: Any, data: bytes) -> None:
@@ -578,6 +627,7 @@ def run_on(
         run_sec = 0.0
         exit_code: int | None = None
         timeout_reason: str | None = None
+        reports_handled = False
 
         def _flush_rewriters() -> None:
             out_tail = out_rewriter.flush()
@@ -593,11 +643,55 @@ def run_on(
                 except BrokenPipeError:
                     pass
 
+        def _finish_on_end() -> Outcome:
+            nonlocal clean_exit
+            _flush_rewriters()
+            _stop_heartbeat()
+            if hb_thread is not None:
+                hb_thread.join(timeout=1.0)
+            try:
+                channel.send_json({"type": "done"})
+            except (BrokenPipeError, OSError):
+                pass
+            try:
+                proc.wait(timeout=max(5.0, timing.stop_wait))
+            except subprocess.TimeoutExpired:
+                _terminate_proc(proc)
+            clean_exit = True
+            if exit_code is not None:
+                if job.repo.reports and not reports_handled:
+                    say("reports were not delivered: missing reports frame")
+                say("built files here are the old ones")
+                return Outcome(
+                    state="finished",
+                    code=exit_code,
+                    transfer_sec=transfer_sec,
+                    run_sec=run_sec,
+                )
+            if timeout_reason is not None:
+                return Outcome(
+                    state="lost",
+                    code=75,
+                    reason=timeout_reason,
+                    transfer_sec=transfer_sec,
+                    run_sec=run_sec,
+                )
+            return Outcome(
+                state="lost" if started else "not started",
+                code=75,
+                reason="helper ended without exit status",
+                transfer_sec=transfer_sec,
+                run_sec=time.monotonic() - run_start if started else 0.0,
+            )
+
         while True:
             frame = _recv()
             if frame is None:
                 _flush_rewriters()
                 if exit_code is not None:
+                    if job.repo.reports and not reports_handled:
+                        say("reports were not delivered: connection lost")
+                    say("built files here are the old ones")
                     return Outcome(
                         state="finished",
                         code=exit_code,
@@ -676,43 +770,61 @@ def run_on(
                 run_sec = time.monotonic() - run_start if started else 0.0
                 continue
             if mtype == "reports":
-                continue
-            if mtype == "end":
-                _flush_rewriters()
-                _stop_heartbeat()
-                if hb_thread is not None:
-                    hb_thread.join(timeout=1.0)
+                if exit_code is None:
+                    continue
+                raw_dirs = msg.get("dirs")
+                if not isinstance(raw_dirs, list) or not all(
+                    isinstance(item, str) for item in raw_dirs
+                ):
+                    say("reports were not delivered: invalid report directory list")
+                    reports_handled = True
+                    continue
+                if not raw_dirs:
+                    reports_handled = True
+                    continue
+                tar_raw = _TarFrameStream(_recv)
+                tar_stream = io.BufferedReader(tar_raw, buffer_size=65536)
+                state = config.state_dir()
                 try:
-                    channel.send_json({"type": "done"})
-                except (BrokenPipeError, OSError):
+                    os.makedirs(state, mode=0o700, exist_ok=True)
+                except OSError:
                     pass
+                tree_lock = FileLock(str(state / "trees" / f"{tree_slug}.lock"))
+                aside = state / "reports" / f"{tree_slug}-{os.urandom(4).hex()}"
                 try:
-                    proc.wait(timeout=max(5.0, timing.stop_wait))
-                except subprocess.TimeoutExpired:
-                    _terminate_proc(proc)
-                clean_exit = True
-                if exit_code is not None:
+                    left_aside = reports.receive(
+                        tar_stream,
+                        raw_dirs,
+                        job.worktree,
+                        tree_lock,
+                        aside,
+                    )
+                except reports.ReportError as exc:
+                    say(f"reports were not delivered: {exc}")
+                    reports_handled = True
+                    if tar_raw.ended:
+                        return _finish_on_end()
+                    _stop_and_terminate()
+                    say("built files here are the old ones")
                     return Outcome(
                         state="finished",
                         code=exit_code,
                         transfer_sec=transfer_sec,
                         run_sec=run_sec,
                     )
-                if timeout_reason is not None:
-                    return Outcome(
-                        state="lost",
-                        code=75,
-                        reason=timeout_reason,
-                        transfer_sec=transfer_sec,
-                        run_sec=run_sec,
-                    )
-                return Outcome(
-                    state="lost" if started else "not started",
-                    code=75,
-                    reason="helper ended without exit status",
-                    transfer_sec=transfer_sec,
-                    run_sec=time.monotonic() - run_start if started else 0.0,
-                )
+                reports_handled = True
+                aside_set = set(left_aside)
+                unique_dirs = list(dict.fromkeys(d.rstrip("/") for d in raw_dirs))
+                copied = [d for d in unique_dirs if d not in aside_set]
+                if copied:
+                    say("reports copied into this worktree")
+                if left_aside:
+                    say(f"reports kept aside in {aside}")
+                if tar_raw.ended:
+                    return _finish_on_end()
+                continue
+            if mtype == "end":
+                return _finish_on_end()
     finally:
         cleaning_up = True
         _stop_heartbeat()

@@ -89,10 +89,36 @@ def _status(args: Sequence[str], *, timing: Timing) -> int:
     return 0
 
 
+def _run_here(
+    command: commands.Command,
+    cwd: Path,
+    wt: worktree.Worktree | None,
+    *,
+    timing: Timing,
+) -> int:
+    tree_lock: FileLock | None = None
+    tree_held = False
+    if wt is not None:
+        _, tree_slug = worktree.names(wt)
+        state = config.state_dir()
+        try:
+            os.makedirs(state, mode=0o700, exist_ok=True)
+            tree_lock = FileLock(str(state / "trees" / f"{tree_slug}.lock"))
+            tree_held = tree_lock.acquire(shared=True, wait=0)
+        except OSError:
+            tree_held = False
+    try:
+        return here.run(command.argv, cwd, timing=timing, say=_say)
+    finally:
+        if tree_held and tree_lock is not None:
+            tree_lock.release()
+
+
 def _run_here_with_optional_slot(
     lock_path: Path,
     command: commands.Command,
     cwd: Path,
+    wt: worktree.Worktree | None,
     *,
     reason_if_free: str,
     reason_if_busy: str,
@@ -110,7 +136,7 @@ def _run_here_with_optional_slot(
 
     try:
         _say(f"running here: {reason}")
-        return here.run(command.argv, cwd, timing=timing, say=_say)
+        return _run_here(command, cwd, wt, timing=timing)
     finally:
         if held:
             slot.release()
@@ -189,7 +215,7 @@ def main(argv: Sequence[str] | None = None, *, timing: Timing = Timing()) -> int
             return _finish(75)
         _say(f"config error: {exc}")
         _say(f"running here: config error: {exc}")
-        return _finish(here.run(command.argv, cwd, timing=timing, say=_say))
+        return _finish(_run_here(command, cwd, wt, timing=timing))
 
     if on_name is not None:
         if cfg is None:
@@ -239,19 +265,20 @@ def main(argv: Sequence[str] | None = None, *, timing: Timing = Timing()) -> int
 
     if cfg is None:
         _say("running here: no config")
-        return _finish(here.run(command.argv, cwd, timing=timing, say=_say))
+        return _finish(_run_here(command, cwd, wt, timing=timing))
 
     in_exclusive = bool(os.environ.get("HERDR_REVIEW_EXCLUSIVE"))
 
     if force_here:
         if in_exclusive:
             _say("running here: inside herdr-review exclusive")
-            return _finish(here.run(command.argv, cwd, timing=timing, say=_say))
+            return _finish(_run_here(command, cwd, wt, timing=timing))
         return _finish(
             _run_here_with_optional_slot(
                 cfg.local.lock,
                 command,
                 cwd,
+                wt,
                 reason_if_free="--here",
                 reason_if_busy="--here",
                 reason_if_error="--here",
@@ -262,22 +289,23 @@ def main(argv: Sequence[str] | None = None, *, timing: Timing = Timing()) -> int
     repo = cfg.repo_for(wt) if wt is not None else None
     if repo is None:
         _say("running here: this repository is not in the config")
-        return _finish(here.run(command.argv, cwd, timing=timing, say=_say))
+        return _finish(_run_here(command, cwd, wt, timing=timing))
 
     verdict = commands.classify(command, repo, cwd, root)
     if not verdict.heavy:
         _say(f"running here: not a heavy command: {verdict.reason}")
-        return _finish(here.run(command.argv, cwd, timing=timing, say=_say))
+        return _finish(_run_here(command, cwd, wt, timing=timing))
 
     if in_exclusive:
         _say("running here: inside herdr-review exclusive")
-        return _finish(here.run(command.argv, cwd, timing=timing, say=_say))
+        return _finish(_run_here(command, cwd, wt, timing=timing))
 
     return _finish(
         _run_here_with_optional_slot(
             cfg.local.lock,
             command,
             cwd,
+            wt,
             reason_if_free="local slot",
             reason_if_busy="local slot is busy",
             reason_if_error="local lock unavailable",

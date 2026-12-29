@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import fnmatch
 import functools
 import hashlib
 import json
@@ -14,6 +15,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 from typing import Any, BinaryIO, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
@@ -1257,6 +1259,208 @@ def toolchain(
     return None
 
 
+def _compile_report_patterns(patterns: Sequence[str]) -> List[Tuple[str, ...]]:
+    compiled: List[Tuple[str, ...]] = []
+    for raw in patterns:
+        if not isinstance(raw, str) or "\x00" in raw or "\\" in raw:
+            continue
+        norm = raw.strip().rstrip("/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        if not norm or norm.startswith("/"):
+            continue
+        raw_parts = norm.split("/")
+        if any(part in ("", ".", "..", ".git") for part in raw_parts):
+            continue
+        parts: List[str] = []
+        for part in raw_parts:
+            if part == "**" and parts and parts[-1] == "**":
+                continue
+            parts.append(part)
+        if parts:
+            compiled.append(tuple(parts))
+    return compiled
+
+
+@functools.lru_cache(maxsize=4096)
+def _match_segments(rel_parts: Tuple[str, ...], pat_parts: Tuple[str, ...]) -> bool:
+    if not pat_parts:
+        return not rel_parts
+    head = pat_parts[0]
+    if head == "**":
+        if _match_segments(rel_parts, pat_parts[1:]):
+            return True
+        if rel_parts:
+            return _match_segments(rel_parts[1:], pat_parts)
+        return False
+    if not rel_parts:
+        return False
+    if not fnmatch.fnmatchcase(rel_parts[0], head):
+        return False
+    return _match_segments(rel_parts[1:], pat_parts[1:])
+
+
+def _dir_touched_since(path: str, since_ns: int) -> bool:
+    try:
+        if os.lstat(path).st_ctime_ns >= since_ns:
+            return True
+    except OSError:
+        return False
+    stack = [path]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if st.st_ctime_ns >= since_ns:
+                        return True
+                    if stat.S_ISDIR(st.st_mode):
+                        stack.append(entry.path)
+        except OSError:
+            continue
+    return False
+
+
+def changed(tree: str, patterns: Sequence[str], since_ns: int) -> List[str]:
+    compiled = _compile_report_patterns(patterns)
+    if not compiled:
+        return []
+    base = os.path.normpath(os.fspath(tree))
+    if not os.path.isdir(base):
+        return []
+
+    found: List[str] = []
+    for dirpath, dirnames, _filenames in os.walk(base, topdown=True, followlinks=False):
+        if dirpath != base:
+            rel = os.path.relpath(dirpath, base)
+            rel_parts = tuple(rel.split(os.sep))
+            if any(_match_segments(rel_parts, pat) for pat in compiled):
+                dirnames[:] = []
+                if _dir_touched_since(dirpath, since_ns):
+                    found.append("/".join(rel_parts))
+                continue
+        dirnames[:] = [
+            d
+            for d in sorted(dirnames)
+            if d not in (".git", "node_modules")
+            and not os.path.islink(os.path.join(dirpath, d))
+        ]
+    found.sort()
+    return found
+
+
+def _fs_now_ns(directory: str) -> int:
+    probe_path = os.path.join(
+        directory, f".remote-run-ts-{os.getpid()}-{os.urandom(4).hex()}"
+    )
+    fd = os.open(probe_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_CLOEXEC, 0o600)
+    try:
+        return os.fstat(fd).st_ctime_ns
+    finally:
+        os.close(fd)
+        try:
+            os.unlink(probe_path)
+        except FileNotFoundError:
+            pass
+
+
+class _TarChannelWriter:
+    def __init__(self, channel: Channel, chunk_size: int = 65536) -> None:
+        self._channel: Channel = channel
+        self._chunk_size: int = chunk_size
+        self._buf: bytearray = bytearray()
+
+    def write(self, data: bytes) -> int:
+        if not data:
+            return 0
+        self._buf.extend(data)
+        while len(self._buf) >= self._chunk_size:
+            chunk = bytes(self._buf[: self._chunk_size])
+            del self._buf[: self._chunk_size]
+            self._channel.send(b"T", chunk)
+        return len(data)
+
+    def flush(self) -> None:
+        if self._buf:
+            chunk = bytes(self._buf)
+            self._buf.clear()
+            self._channel.send(b"T", chunk)
+
+
+def _stream_reports(channel: Channel, tree_dir: str, report_dirs: Sequence[str]) -> None:
+    writer = _TarChannelWriter(channel)
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC
+    with tarfile.open(fileobj=writer, mode="w|gz", compresslevel=1) as tar:  # type: ignore[arg-type]
+        for rel_dir in report_dirs:
+            abs_dir = os.path.join(tree_dir, *rel_dir.split("/"))
+            try:
+                root_st = os.lstat(abs_dir)
+            except OSError:
+                continue
+            if not stat.S_ISDIR(root_st.st_mode):
+                continue
+
+            root_info = tarfile.TarInfo(name=rel_dir)
+            root_info.type = tarfile.DIRTYPE
+            root_info.mode = stat.S_IMODE(root_st.st_mode)
+            root_info.mtime = int(root_st.st_mtime)
+            tar.addfile(root_info)
+
+            stack: List[Tuple[str, str]] = [(abs_dir, rel_dir)]
+            while stack:
+                cur_abs, cur_rel = stack.pop()
+                try:
+                    entries = sorted(os.listdir(cur_abs))
+                except OSError:
+                    continue
+                subdirs: List[Tuple[str, str]] = []
+                for name in entries:
+                    entry_path = os.path.join(cur_abs, name)
+                    arcname = f"{cur_rel}/{name}"
+                    try:
+                        st = os.lstat(entry_path)
+                    except OSError:
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        dinfo = tarfile.TarInfo(name=arcname)
+                        dinfo.type = tarfile.DIRTYPE
+                        dinfo.mode = stat.S_IMODE(st.st_mode)
+                        dinfo.mtime = int(st.st_mtime)
+                        tar.addfile(dinfo)
+                        subdirs.append((entry_path, arcname))
+                    elif stat.S_ISREG(st.st_mode):
+                        try:
+                            fd = os.open(entry_path, open_flags)
+                        except OSError:
+                            continue
+                        try:
+                            fst = os.fstat(fd)
+                            if not stat.S_ISREG(fst.st_mode):
+                                os.close(fd)
+                                continue
+                            fh = os.fdopen(fd, "rb")
+                        except OSError:
+                            try:
+                                os.close(fd)
+                            except OSError:
+                                pass
+                            continue
+                        with fh:
+                            finfo = tarfile.TarInfo(name=arcname)
+                            finfo.type = tarfile.REGTYPE
+                            finfo.size = fst.st_size
+                            finfo.mode = stat.S_IMODE(fst.st_mode)
+                            finfo.mtime = int(fst.st_mtime)
+                            tar.addfile(finfo, fh)
+                for sub in reversed(subdirs):
+                    stack.append(sub)
+    writer.flush()
+
+
 def _run_mode() -> None:
     channel = Channel(sys.stdin.buffer, sys.stdout.buffer)
     msg_queue: Any = queue.Queue()
@@ -1396,6 +1600,8 @@ def _run_mode() -> None:
             return
 
         source = str(go_msg.get("source", ""))
+        reports_patterns = [str(item) for item in (go_msg.get("reports") or ())]
+        since_ns = 0
         try:
             lay_out(
                 store,
@@ -1470,6 +1676,11 @@ def _run_mode() -> None:
                     )
                     suffix = f": {detail[:200]}" if detail else ""
                     raise NotStarted(f"before command exited with status {bproc.returncode}{suffix}")
+
+            probe_dir = os.path.join(store.tree_dir, ".git")
+            if not os.path.isdir(probe_dir):
+                probe_dir = store.tree_dir
+            since_ns = _fs_now_ns(probe_dir)
 
             try:
                 child = subprocess.Popen(
@@ -1550,7 +1761,14 @@ def _run_mode() -> None:
             else:
                 code = 128 + (-rc) if rc < 0 else rc
                 channel.send_json({"type": "exit", "code": code})
-                channel.send_json({"type": "reports", "dirs": []})
+                report_dirs = (
+                    changed(store.tree_dir, reports_patterns, since_ns)
+                    if reports_patterns
+                    else []
+                )
+                channel.send_json({"type": "reports", "dirs": report_dirs})
+                if report_dirs:
+                    _stream_reports(channel, store.tree_dir, report_dirs)
                 channel.send_json({"type": "end"})
         except OSError:
             return
