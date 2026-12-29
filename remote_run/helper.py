@@ -1965,21 +1965,34 @@ def _run_mode() -> None:
             if not os.path.isdir(probe_dir):
                 probe_dir = store.tree_dir
             since_ns = _fs_now_ns(probe_dir)
-
-            try:
-                child = subprocess.Popen(
-                    remote_argv,
-                    cwd=remote_cwd,
-                    env=build_env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                )
-            except OSError as exc:
-                raise NotStarted(f"{remote_argv[0]}: {exc.strerror or exc}") from exc
         except (NotStarted, _LayoutError, ValueError, OSError) as exc:
             jr = exc.journal_reason if isinstance(exc, NotStarted) else ""
             _refuse(str(exc) or "failed before start", journal_reason=jr)
+            return
+
+        try:
+            channel.send_json({"type": "prepared"})
+        except OSError:
+            return
+
+        launch_msg = msg_queue.get()
+        if launch_msg is None:
+            return
+        if not isinstance(launch_msg, dict) or launch_msg.get("type") != "launch":
+            _refuse("expected launch message")
+            return
+
+        try:
+            child = subprocess.Popen(
+                remote_argv,
+                cwd=remote_cwd,
+                env=build_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        except OSError as exc:
+            _refuse(f"{remote_argv[0]}: {exc.strerror or exc}")
             return
 
         try:

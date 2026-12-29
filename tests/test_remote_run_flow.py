@@ -881,6 +881,121 @@ class FlowTests(unittest.TestCase):
         self.assertNotIn("JAVA_HOME", r_auto.stderr)
         self.assertEqual(self.box.calls(), [str(self.box.tree()), str(self.box.tree())])
 
+    def test_launch_handshake_controls_fallback_on_drop_and_refusal(self) -> None:
+        from remote_run import helper as helper_mod
+
+        self.box.config(
+            machines=[
+                {"name": "m1", "ssh": "laptop.example"},
+                {"name": "m2", "ssh": "laptop.example"},
+            ]
+        )
+        m1 = config.Machine(name="m1", ssh="laptop.example", root=str(self.box.there / "cache"), max_load=1000)
+        m2 = config.Machine(name="m2", ssh="laptop.example", root=str(self.box.there / "cache"), max_load=1000)
+        fit_probes = [
+            machine.Probe(machine=m, load=0.2, cpus=8, memory_gib=32.0, disk_gib=500.0, slots_free=1, git="2.45.0")
+            for m in (m1, m2)
+        ]
+
+        def _fake_proc(messages: list[dict[str, object]]) -> object:
+            out_buf = io.BytesIO()
+            w = helper_mod.Channel(io.BytesIO(), out_buf)
+            for item in messages:
+                w.send_json(item)
+            out_buf.seek(0)
+
+            class _Proc:
+                def __init__(self) -> None:
+                    self.stdin = io.BytesIO()
+                    self.stdout = out_buf
+                    self.stderr = io.BytesIO()
+                    self.returncode: int | None = 0
+
+                def poll(self) -> int | None:
+                    return self.returncode
+
+                def terminate(self) -> None:
+                    pass
+
+                def kill(self) -> None:
+                    pass
+
+                def wait(self, timeout: float | None = None) -> int:
+                    return 0
+
+            return _Proc()
+
+        ready = {"type": "ready", "tree_dir": "/remote/tree", "bares": {"": "/r/root.git"}}
+        orig_cwd = os.getcwd()
+        os.chdir(self.box.repo)
+        try:
+            # 1. Drop after prepared -> launch on m1 exits 75 and does NOT try m2 or fall back locally
+            tried: list[str] = []
+
+            def _open_drop_after_launch(m: config.Machine, _mode: str, **_kw: object) -> object:
+                tried.append(m.name)
+                return _fake_proc([ready, {"type": "prepared"}])
+
+            stderr_1 = io.StringIO()
+            with (
+                self.box.busy_here(),
+                mock.patch.object(machine, "probe_all", return_value=fit_probes),
+                mock.patch.object(machine, "open_helper", side_effect=_open_drop_after_launch),
+                mock.patch.object(snapshot, "push"),
+                mock.patch.object(cli, "_run_here", return_value=0) as mock_local,
+                mock.patch("sys.stderr", stderr_1),
+            ):
+                rc1 = cli.main(list(BUILD), timing=FAST)
+            self.assertEqual(rc1, 75)
+            self.assertEqual(tried, ["m1"])
+            mock_local.assert_not_called()
+
+            # 2. Explicit refused after launch (Popen OSError) tries m2 and falls back locally
+            tried.clear()
+
+            def _open_refused_after_launch(m: config.Machine, _mode: str, **_kw: object) -> object:
+                tried.append(m.name)
+                return _fake_proc(
+                    [ready, {"type": "prepared"}, {"type": "refused", "reason": "gradlew: No such file"}]
+                )
+
+            stderr_2 = io.StringIO()
+            with (
+                self.box.busy_here(),
+                mock.patch.object(machine, "probe_all", return_value=fit_probes),
+                mock.patch.object(machine, "open_helper", side_effect=_open_refused_after_launch),
+                mock.patch.object(snapshot, "push"),
+                mock.patch.object(cli, "_run_here", return_value=0) as mock_local,
+                mock.patch("sys.stderr", stderr_2),
+            ):
+                rc2 = cli.main(list(BUILD), timing=FAST)
+            self.assertEqual(rc2, 0)
+            self.assertEqual(tried, ["m1", "m2"])
+            mock_local.assert_called_once()
+
+            # 3. Drop before prepared (during lay_out/before) tries m2 and falls back locally
+            tried.clear()
+
+            def _open_drop_before_prepared(m: config.Machine, _mode: str, **_kw: object) -> object:
+                tried.append(m.name)
+                return _fake_proc([ready])
+
+            stderr_3 = io.StringIO()
+            with (
+                self.box.busy_here(),
+                mock.patch.object(machine, "probe_all", return_value=fit_probes),
+                mock.patch.object(machine, "open_helper", side_effect=_open_drop_before_prepared),
+                mock.patch.object(snapshot, "push"),
+                mock.patch.object(cli, "_run_here", return_value=0) as mock_local,
+                mock.patch("sys.stderr", stderr_3),
+            ):
+                rc3 = cli.main(list(BUILD), timing=FAST)
+            self.assertEqual(rc3, 0)
+            self.assertEqual(tried, ["m1", "m2"])
+            mock_local.assert_called_once()
+        finally:
+            os.chdir(orig_cwd)
+
 
 if __name__ == "__main__":
     unittest.main()

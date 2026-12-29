@@ -648,6 +648,7 @@ def run_on(
         out_rewriter = _PathRewriter(needle, replacement)
         err_rewriter = _PathRewriter(needle, replacement)
 
+        launch_sent = False
         started = False
         run_start = 0.0
         run_sec = 0.0
@@ -703,7 +704,7 @@ def run_on(
                     run_sec=run_sec,
                 )
             return Outcome(
-                state="lost" if started else "not started",
+                state="lost" if (started or launch_sent) else "not started",
                 code=75,
                 reason="helper ended without exit status",
                 transfer_sec=transfer_sec,
@@ -726,6 +727,13 @@ def run_on(
                     )
                 if not started:
                     _stop_and_terminate()
+                    if launch_sent:
+                        return Outcome(
+                            state="lost",
+                            code=75,
+                            reason=_stderr_detail("connection lost after launch permission"),
+                            transfer_sec=transfer_sec,
+                        )
                     return Outcome(
                         state="not started",
                         reason=_stderr_detail("helper closed connection before start"),
@@ -779,6 +787,20 @@ def run_on(
                 reason = str(msg.get("reason") or "")
                 if reason:
                     say(f'rebuilt worktree on "{machine.name}": {reason}')
+                continue
+            if mtype == "prepared":
+                if not launch_sent and not started:
+                    launch_sent = True
+                    try:
+                        channel.send_json({"type": "launch"})
+                    except (BrokenPipeError, OSError):
+                        _stop_and_terminate()
+                        return Outcome(
+                            state="lost",
+                            code=75,
+                            reason=_stderr_detail("connection lost after launch permission"),
+                            transfer_sec=transfer_sec,
+                        )
                 continue
             if mtype == "started":
                 if not started:

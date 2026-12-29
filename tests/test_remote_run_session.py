@@ -955,6 +955,172 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('remote-run: still preparing on "laptop"', r.stderr)
 
+    def test_prepared_launch_handshake_states_and_helper_guard(self) -> None:
+        with self.box.path_env():
+            cfg = config.load()
+            assert cfg is not None
+            wt = worktree.find(self.box.repo)
+            assert wt is not None
+            repo = cfg.repo_for(wt)
+            assert repo is not None
+            cmd = commands.resolve(["./gradlew", "build"], self.box.repo, wt.root)
+
+            def _sent_json_types(raw_stdin: bytes) -> list[str]:
+                ch = helper.Channel(io.BytesIO(raw_stdin), io.BytesIO())
+                types: list[str] = []
+                while True:
+                    frame = ch.receive()
+                    if frame is None:
+                        break
+                    kind, payload = frame
+                    if kind == b"J":
+                        types.append(str(json.loads(payload.decode("utf-8")).get("type")))
+                return types
+
+            def _run_mock(messages: list[dict[str, object]]) -> tuple[session.Outcome, list[str]]:
+                out_buf = io.BytesIO()
+                writer = helper.Channel(io.BytesIO(), out_buf)
+                for m in messages:
+                    writer.send_json(m)
+                out_buf.seek(0)
+                captured = bytearray()
+
+                class _CaptureStdin(io.BytesIO):
+                    def write(self, b: object) -> int:
+                        data = bytes(b)  # type: ignore[arg-type]
+                        captured.extend(data)
+                        return super().write(data)
+
+                stdin_buf = _CaptureStdin()
+
+                class _FakeProc:
+                    def __init__(self) -> None:
+                        self.stdin = stdin_buf
+                        self.stdout = out_buf
+                        self.stderr = io.BytesIO()
+                        self.returncode: int | None = 0
+
+                    def poll(self) -> int | None:
+                        return self.returncode
+
+                    def terminate(self) -> None:
+                        pass
+
+                    def kill(self) -> None:
+                        pass
+
+                    def wait(self, timeout: float | None = None) -> int:
+                        return 0
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    snap = snapshot.take(wt, Path(tmp))
+                    job = session.Job(wt, repo, cmd, self.box.repo, snap, Path(tmp), False)
+                    with (
+                        mock.patch.object(machine, "open_helper", return_value=_FakeProc()),
+                        mock.patch.object(snapshot, "push"),
+                    ):
+                        outcome = session.run_on(cfg.machines[0], job, FAST, lambda _s: None)
+                return outcome, _sent_json_types(bytes(captured))
+
+            ready = {"type": "ready", "tree_dir": "/remote/tree", "bares": {"": "/r/root.git"}}
+
+            # 1. Drop after prepared -> launch (before started) is conservatively "lost"
+            o_lost, sent_lost = _run_mock([ready, {"type": "prepared"}])
+            self.assertEqual((o_lost.state, o_lost.code), ("lost", 75))
+            self.assertIn("launch", sent_lost)
+
+            # 2. Explicit refused after launch (e.g. Popen OSError) stays "not started"
+            o_refused, sent_refused = _run_mock(
+                [ready, {"type": "prepared"}, {"type": "refused", "reason": "gradlew: Permission denied"}]
+            )
+            self.assertEqual(o_refused.state, "not started")
+            self.assertIn("Permission denied", o_refused.reason)
+            self.assertIn("launch", sent_refused)
+
+            # 3. Drop before prepared (during lay_out/before) stays "not started"
+            o_early, sent_early = _run_mock([ready])
+            self.assertEqual(o_early.state, "not started")
+            self.assertNotIn("launch", sent_early)
+
+            # 4. Real helper waits for "launch" after "prepared" and refuses unexpected messages without Popen
+            m = cfg.machines[0]
+            with tempfile.TemporaryDirectory() as tmp:
+                snap = snapshot.take(wt, Path(tmp))
+                repo_slug, tree_slug = worktree.names(wt)
+                proc = machine.open_helper(m, "run")
+                try:
+                    assert proc.stdin is not None and proc.stdout is not None
+                    ch = helper.Channel(proc.stdout, proc.stdin)
+                    ch.send_json(
+                        {
+                            "type": "run",
+                            "root": m.root,
+                            "repo": repo_slug,
+                            "tree": tree_slug,
+                            "slots": m.slots,
+                            "unit": "u-launch-guard",
+                            "stop_wait": 1.0,
+                            "min_free_bytes": 0,
+                            "fresh": False,
+                            "silence": 5.0,
+                            "max_minutes": 1.0,
+                            "part_paths": [p.path for p in snap.parts],
+                            "machine_env": dict(m.env),
+                        }
+                    )
+                    frame = ch.receive()
+                    assert frame is not None
+                    ready_msg = json.loads(frame[1].decode("utf-8"))
+                    self.assertEqual(ready_msg["type"], "ready")
+                    for part in snap.parts:
+                        snapshot.push(
+                            part,
+                            Path(tmp),
+                            f"{m.ssh}:{ready_msg['bares'][part.path]}",
+                            tree_slug,
+                            ssh=machine.SSH,
+                            timeout=15.0,
+                        )
+                    ch.send_json(
+                        {
+                            "type": "go",
+                            "parts": [
+                                {"path": p.path, "commit": p.commit, "head": p.head}
+                                for p in snap.parts
+                            ],
+                            "absent": list(snap.absent),
+                            "cwd_rel": "",
+                            "tool": cmd.tool,
+                            "argv": list(cmd.argv),
+                            "program": cmd.program,
+                            "env": {},
+                            "machine_env": dict(m.env),
+                            "keep": list(repo.keep),
+                            "before": [],
+                            "reports": [],
+                            "local_toolchain": None,
+                            "source": str(wt.root),
+                        }
+                    )
+                    prep_frame = ch.receive()
+                    assert prep_frame is not None
+                    self.assertEqual(json.loads(prep_frame[1].decode("utf-8"))["type"], "prepared")
+                    self.assertEqual(self.box.calls(), [])
+                    ch.send_json({"type": "unexpected"})
+                    ref_frame = ch.receive()
+                    assert ref_frame is not None
+                    ref_msg = json.loads(ref_frame[1].decode("utf-8"))
+                    self.assertEqual(ref_msg["type"], "refused")
+                    self.assertIn("launch", ref_msg["reason"])
+                    self.assertEqual(self.box.calls(), [])
+                finally:
+                    if proc.stdin is not None:
+                        proc.stdin.close()
+                    proc.wait(timeout=5.0)
+                    for s in (proc.stdout, proc.stderr):
+                        if s is not None:
+                            s.close()
+
 
 if __name__ == "__main__":
     unittest.main()
