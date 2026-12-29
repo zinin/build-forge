@@ -279,7 +279,9 @@ class HookTests(unittest.TestCase):
             'Insert "remote-run -- " right before the build command and repeat everything else unchanged',
             result.stderr,
         )
-        self.assertIn("remote-run --here -- ", result.stderr)
+        self.assertIn("&& remote-run -- ./gradlew build", result.stderr)
+        # A model that is offered --here takes it, and then no run ever leaves
+        self.assertNotIn("--here", result.stderr)
         self.assertNotIn("remote-run: exit ", result.stderr)
 
     def test_failure_of_the_hook_lets_the_command_through(self) -> None:
