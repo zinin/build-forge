@@ -62,6 +62,7 @@ class _PreparedPart:
     head: str
     head_tree: str
     head_files: set[bytes]
+    real_index: bytes
     real_gitlinks: dict[bytes, str]
     real_files: list[bytes]
     children: list[tuple[str, _PreparedPart]]
@@ -314,21 +315,12 @@ def _prepare_part(
         head=head,
         head_tree=head_tree,
         head_files=head_files,
+        real_index=real_index_raw,
         real_gitlinks=real_gitlinks,
         real_files=real_files,
         children=children,
         absent=absent,
     )
-
-
-def _behind_symlink(root: Path, directory: str, known: dict[str, bool]) -> bool:
-    """Whether the way to `directory` goes through a symlink: for git the tracked files behind it are deleted."""
-    if not directory:
-        return False
-    if directory not in known:
-        parent = os.path.dirname(directory)
-        known[directory] = _behind_symlink(root, parent, known) or os.path.islink(root / directory)
-    return known[directory]
 
 
 def _build_part(prepared: _PreparedPart, store: Path) -> list[Part]:
@@ -372,7 +364,14 @@ def _build_part(prepared: _PreparedPart, store: Path) -> list[Part]:
         "-c", "commit.gpgsign=false",
     ]
 
-    git([*base_args, "read-tree", "--empty"], prepared.worktree.root, env=part_env)
+    # Neither HEAD nor an empty index will do as the start: the entries of the real index hold what the disk may not tell,
+    # like permissions with core.filemode=false. `add -A` then brings all of them up to date, ignored files too.
+    git(
+        [*base_args, "update-index", "-z", "--index-info"],
+        prepared.worktree.root,
+        env=part_env,
+        input=prepared.real_index,
+    )
     git([*base_args, "add", "-A"], prepared.worktree.root, env=part_env)
 
     temp_index_raw = git(
@@ -387,24 +386,11 @@ def _build_part(prepared: _PreparedPart, store: Path) -> list[Part]:
             display = _join_rel(prepared.path, os.fsdecode(rel_b))
             raise Unsupported(f"embedded git repository at {display}")
 
-    existing_real_files: list[bytes] = []
-    known_links: dict[str, bool] = {}
-    for rel_b in prepared.real_files:
-        rel = os.fsdecode(rel_b)
-        if _behind_symlink(prepared.worktree.root, os.path.dirname(rel), known_links):
-            continue
-        try:
-            st = os.lstat(prepared.worktree.root / rel)
-        except OSError:
-            continue
-        if not stat.S_ISDIR(st.st_mode):
-            existing_real_files.append(rel_b)
-
     where = prepared.path or str(prepared.worktree.root)
     real_file_set = set(prepared.real_files)
     staged_added_list: list[str] = []
-    for rel_b in existing_real_files:
-        if rel_b not in prepared.head_files and rel_b not in prepared.real_gitlinks:
+    for rel_b in prepared.real_files:
+        if rel_b in temp_file_set and rel_b not in prepared.head_files:
             try:
                 staged_added_list.append(rel_b.decode("utf-8"))
             except UnicodeDecodeError as exc:
@@ -423,29 +409,9 @@ def _build_part(prepared: _PreparedPart, store: Path) -> list[Part]:
     staged_added = tuple(sorted(staged_added_list))
     staged_removed = tuple(sorted(staged_removed_list))
 
-    if existing_real_files:
+    for child_rel, child_commit in child_commits:
         git(
-            [*base_args, "update-index", "--add", "--remove", "-z", "--stdin"],
-            prepared.worktree.root,
-            env=part_env,
-            input=b"\x00".join(existing_real_files) + b"\x00",
-        )
-
-    child_commit_by_rel = dict(child_commits)
-    for rel_b in sorted(prepared.real_gitlinks):
-        rel_str = os.fsdecode(rel_b)
-        oid = child_commit_by_rel.get(rel_str, prepared.real_gitlinks[rel_b])
-        git(
-            [
-                *base_args,
-                "update-index",
-                "--add",
-                "--replace",  # stray files in the directory of an uninitialized submodule are not sent
-                "--cacheinfo",
-                "160000",
-                oid,
-                rel_str,
-            ],
+            [*base_args, "update-index", "--add", "--cacheinfo", "160000", child_commit, child_rel],
             prepared.worktree.root,
             env=part_env,
         )

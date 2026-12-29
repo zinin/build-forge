@@ -558,6 +558,32 @@ class SnapshotTests(unittest.TestCase):
         self.assertIn("off", links)
         self.assertIn("lib", links)
 
+    def modes(self, *paths: str) -> dict[str, str]:
+        listing = self.box.git("ls-tree", "refs/snapshots/snap", *paths, cwd=self._bare_for(""))
+        return {line.split("\t", 1)[1]: line.split(" ", 1)[0] for line in listing.splitlines()}
+
+    def test_what_only_the_index_knows_survives(self) -> None:
+        # Like on a file system without permissions and symlinks: git takes both from the index there
+        self.box.write("tracked.sh", "1").chmod(0o755)
+        (self.box.repo / "link").symlink_to("tracked.sh")
+        self.box.git("add", "-A")
+        self.box.git("commit", "-qm", "an executable file and a symlink")
+        self.box.git("config", "core.filemode", "false")
+        self.box.git("config", "core.symlinks", "false")
+        self.box.write("tracked.sh", "2")
+        (self.box.repo / "link").unlink()
+        self.box.write("link", "tracked.sh")
+        self.box.write("staged.sh", "3")
+        self.box.git("add", "--chmod=+x", "staged.sh")
+        self.assertNotIn("link", self.box.git("status", "--porcelain"))
+
+        files = self.sent()
+        self.assertEqual((files["tracked.sh"], files["staged.sh"]), (b"2", b"3"))
+        self.assertEqual(
+            self.modes("tracked.sh", "staged.sh", "link", "gradlew"),
+            {"tracked.sh": "100755", "staged.sh": "100755", "link": "120000", "gradlew": "100755"},
+        )
+
     def test_stray_file_in_an_uninitialized_submodule_is_left_out(self) -> None:
         self._setup_submodules()
         recorded = self.box.git("rev-parse", "HEAD:off").strip()
