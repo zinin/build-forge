@@ -2,7 +2,7 @@
 
 All notable changes to build-forge will be documented here.
 
-## [Unreleased]
+## [0.5.0] - 2026-12-29
 
 ### Added
 - **Optional remote build offloading (`remote-run`):** `bin/remote-run` and the `remote_run` package offload heavy Gradle and Cargo runs over SSH to another Linux machine configured in `~/.config/build-forge/remote.toml` (example in `skills/build/references/remote.example.toml`), syncing the git worktree and initialized submodules (excluding ignored files outside the index) under the remote `root` without touching `origin`, running inside a `systemd-run --user` transient service, copying configured reports back, and providing `remote-run status` and `remote-run --explain`.
