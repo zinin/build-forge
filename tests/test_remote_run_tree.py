@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from remote_run import snapshot, worktree
+from remote_run import helper, snapshot, worktree
 from remote_run.helper import (
     FileLock,
     Store,
@@ -529,6 +529,255 @@ class TreeTests(unittest.TestCase):
                     Store(str(self.remote_root), bad_slug, "tree-1")
                 with self.assertRaises(ValueError):
                     Store(str(self.remote_root), "repo-1", bad_slug)
+
+    def test_lay_out_symlink_at_part_and_tree_heals_without_touching_outside(self) -> None:
+        self._add_submodule_lib()
+        self.assertIsNone(self.transfer())
+
+        outside = self.box.there / "outside-target"
+        outside.mkdir()
+        (outside / "sentinel.txt").write_text("untouched", encoding="utf-8")
+
+        # (a1) Symlink at <tree_dir>/<part_rel> pointing outside store.root
+        wt = worktree.find(self.box.repo)
+        assert wt is not None
+        snap = snapshot.take(wt, self.snap_store)
+        lib_part = next(p for p in snap.parts if p.path == "lib")
+        shutil.rmtree(self.tree / "lib")
+        os.symlink(str(outside), str(self.tree / "lib"))
+        reason = lay_out(
+            self._current_store,
+            [{"path": lib_part.path, "commit": lib_part.commit, "head": lib_part.head}],
+            [],
+            self.keep,
+        )
+        self.assertIsNotNone(reason)
+        self.assertFalse((outside / ".git").exists())
+        self.assertEqual((outside / "sentinel.txt").read_text(encoding="utf-8"), "untouched")
+        self.assertTrue((self.tree / "lib" / "sub.txt").is_file())
+        self.assertFalse((self.tree / "lib").is_symlink())
+
+        # (a2) Damaged store.tree_dir replaced by a symlink pointing outside store.root
+        shutil.rmtree(self.tree)
+        os.symlink(str(outside), str(self.tree))
+        reason2 = self.transfer()
+        self.assertIsNotNone(reason2)
+        self.assertFalse((outside / ".git").exists())
+        self.assertEqual((outside / "sentinel.txt").read_text(encoding="utf-8"), "untouched")
+        self.assertFalse(self.tree.is_symlink())
+        self.assertEqual(self.files(self.tree), self.files(self.box.repo))
+
+    def test_lay_out_replaces_tracked_symlink_with_dir_and_submodule(self) -> None:
+        outside = self.box.there / "outside-sub"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("safe", encoding="utf-8")
+
+        # Commit 1: tracked symlink "sub" pointing outside
+        os.symlink(str(outside), str(self.box.repo / "sub"))
+        self.box.git("add", "sub")
+        self.box.git("commit", "-qm", "add symlink sub")
+        self.assertIsNone(self.transfer())
+        self.assertTrue((self.tree / "sub").is_symlink())
+
+        # Commit 2: replace symlink "sub" with directory containing submodule "sub/lib"
+        (self.box.repo / "sub").unlink()
+        origin = _init_sub_origin(
+            self.box,
+            self.box.there / "sub-lib-origin",
+            {"nested.txt": "nested\n"},
+        )
+        self.box.git(
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            str(origin),
+            "sub/lib",
+        )
+        self.box.git("commit", "-qm", "replace symlink with sub/lib")
+
+        # Should not fail upfront on existing on-disk symlink; must lay out cleanly
+        self.transfer()
+        self.assertFalse((self.tree / "sub").is_symlink())
+        self.assertTrue((self.tree / "sub" / "lib" / "nested.txt").is_file())
+        self.assertFalse((outside / "lib").exists())
+        self.assertEqual((outside / "keep.txt").read_text(encoding="utf-8"), "safe")
+
+        # Also test replacing symlink with absent submodule path
+        self.box.git("submodule", "deinit", "-f", "sub/lib")
+        shutil.rmtree(self.tree / "sub")
+        os.symlink(str(outside), str(self.tree / "sub"))
+        self.transfer()
+        self.assertFalse((self.tree / "sub").is_symlink())
+        self.assertEqual(os.listdir(self.tree / "sub" / "lib"), [])
+        self.assertEqual((outside / "keep.txt").read_text(encoding="utf-8"), "safe")
+
+    def test_lay_out_sorts_parts_parent_before_child(self) -> None:
+        self.box.write("lib", "regular-file\n")
+        self.box.git("add", "lib")
+        self.box.git("commit", "-qm", "lib as file")
+        self.assertIsNone(self.transfer())
+        (self.tree / "build").mkdir(exist_ok=True)
+        (self.tree / "build" / "cache").write_text("keep", encoding="utf-8")
+
+        (self.box.repo / "lib").unlink()
+        self.box.git("rm", "-q", "lib")
+        self._add_submodule_lib()
+
+        wt = worktree.find(self.box.repo)
+        assert wt is not None
+        snap = snapshot.take(wt, self.snap_store)
+        st = self._current_store
+        part_dicts: list[dict[str, str]] = []
+        for part in snap.parts:
+            bare_path = st.bare(part.path)
+            snapshot.push(part, self.snap_store, bare_path, self.tree_slug, timeout=20)
+            part_dicts.append({"path": part.path, "commit": part.commit, "head": part.head})
+
+        # Pass child ("lib") before parent ("")
+        reversed_parts = list(reversed(part_dicts))
+        self.assertEqual(reversed_parts[0]["path"], "lib")
+        reason = lay_out(st, reversed_parts, snap.absent, self.keep)
+        self.assertIsNone(reason)
+        self.assertTrue((self.tree / "build" / "cache").exists())
+        self.assertEqual(self.files(self.tree), self.files(self.box.repo))
+
+    def test_make_room_cleans_orphan_tree_dirs_without_json(self) -> None:
+        wt = worktree.find(self.box.repo)
+        assert wt is not None
+        snap = snapshot.take(wt, self.snap_store)
+
+        trees_dir = self.remote_root / self.repo_slug / "trees"
+        for name, age in (
+            ("orphan-old", 8 * 86400),
+            ("orphan-busy", 8 * 86400),
+            ("orphan-recent", 1 * 86400),
+        ):
+            st = self.store(name)
+            bare_path = st.bare("")
+            snapshot.push(snap.parts[0], self.snap_store, bare_path, name, timeout=20)
+            tdir = Path(st.tree_dir)
+            tdir.mkdir(parents=True, exist_ok=True)
+            (tdir / "data").write_text("x", encoding="utf-8")
+            ts = NOW - age
+            os.utime(tdir, (ts, ts))
+            self.lock_file(name).touch()
+            self.assertFalse(Path(st.meta_path).exists())
+
+        dot_dir = trees_dir / ".tmp-keep"
+        dot_dir.mkdir(parents=True, exist_ok=True)
+        os.utime(dot_dir, (NOW - 9 * 86400, NOW - 9 * 86400))
+
+        busy = FileLock(str(self.lock_file("orphan-busy")))
+        self.assertTrue(busy.acquire(wait=0))
+        self._hold([busy])
+
+        make_room(self.store("current"), 0, NOW)
+        self.assertEqual(self.folders(), [".tmp-keep", "orphan-busy", "orphan-recent"])
+        self.assertEqual(self.snapshot_refs(), ["orphan-busy", "orphan-recent"])
+        self.assertFalse(self.lock_file("orphan-old").exists())
+
+        with self.assertRaisesRegex(NotStarted, "disk"):
+            make_room(self.store("current"), 10**18, NOW)
+        self.assertEqual(self.folders(), [".tmp-keep", "orphan-busy"])
+        self.assertEqual(self.snapshot_refs(), ["orphan-busy"])
+        self.assertFalse(self.lock_file("orphan-recent").exists())
+
+    def test_local_git_env_vars_falls_back_on_error_or_empty(self) -> None:
+        helper._local_git_env_vars.cache_clear()
+        try:
+            for fake in (
+                mock.Mock(returncode=1, stdout=b"", stderr=b"err"),
+                mock.Mock(returncode=0, stdout=b"\n", stderr=b""),
+            ):
+                helper._local_git_env_vars.cache_clear()
+                with mock.patch("remote_run.helper.subprocess.run", return_value=fake):
+                    got = helper._local_git_env_vars()
+                self.assertIn("GIT_DIR", got)
+                self.assertIn("GIT_INDEX_FILE", got)
+        finally:
+            helper._local_git_env_vars.cache_clear()
+
+    def test_unit_is_active_fails_closed_on_empty_or_unexpected_output(self) -> None:
+        self.lock_file("a").write_text("old", encoding="utf-8")
+        for rc, out in ((1, b""), (1, b"error\n"), (2, b"")):
+            with self.subTest(rc=rc, out=out):
+                fake = mock.Mock(returncode=rc, stdout=out, stderr=b"Failed to connect to bus\n")
+                with mock.patch("remote_run.helper.subprocess.run", return_value=fake):
+                    with self.assertRaisesRegex(NotStarted, "previous run"):
+                        reserve(self.store("a"), 1, "new", 0.05)
+
+        for rc, out in ((3, b"inactive\n"), (3, b"failed\n"), (4, b"unknown\n")):
+            with self.subTest(inactive_state=out):
+                self.lock_file("a").write_text("old", encoding="utf-8")
+                fake = mock.Mock(returncode=rc, stdout=out, stderr=b"")
+                with mock.patch("remote_run.helper.subprocess.run", return_value=fake):
+                    locks = reserve(self.store("a"), 1, "new", 0.05)
+                for lk in locks:
+                    lk.release()
+
+    def test_lay_out_verification_detects_untracked_even_with_show_untracked_no(self) -> None:
+        gitconfig = self.box.there / "custom.gitconfig"
+        gitconfig.write_text("[status]\n\tshowUntrackedFiles = no\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(gitconfig)}):
+            self.assertIsNone(self.transfer())
+            (self.tree / "extra-keep").mkdir(exist_ok=True)
+            (self.tree / "extra-keep" / "leftover.txt").write_text("unignored", encoding="utf-8")
+            reason = self.transfer(keep=("extra-keep",))
+            self.assertIsNotNone(reason)
+            self.assertFalse((self.tree / "extra-keep").exists())
+
+    def test_symlinked_store_root_allowed_for_safe_target_and_rejected_for_unsafe(self) -> None:
+        home_link = self.box.there / "home-link"
+        slash_link = self.box.there / "slash-link"
+        os.symlink(str(self.box.there), str(home_link))
+        os.symlink(os.path.sep, str(slash_link))
+        for bad in (home_link, slash_link):
+            with self.subTest(bad=str(bad)), self.assertRaises(ValueError):
+                Store(str(bad), "repo-1", "tree-1")
+
+        real_cache = self.box.there / "real-cache"
+        real_cache.mkdir()
+        cache_link = self.box.there / "cache-link"
+        os.symlink(str(real_cache), str(cache_link))
+
+        old_st = Store(str(cache_link), self.repo_slug, "8d")
+        Path(old_st.tree_dir).mkdir(parents=True, exist_ok=True)
+        (Path(old_st.tree_dir) / "f").write_text("old", encoding="utf-8")
+        remember(old_st, str(self.box.repo), NOW - 8 * 86400)
+
+        cur_st = Store(str(cache_link), self.repo_slug, "current")
+        make_room(cur_st, 0, NOW)
+        self.assertFalse(Path(old_st.tree_dir).exists())
+        self.assertFalse(Path(old_st.meta_path).exists())
+
+    def test_make_room_skips_tree_with_active_previous_unit(self) -> None:
+        wt = worktree.find(self.box.repo)
+        assert wt is not None
+        snap = snapshot.take(wt, self.snap_store)
+
+        st = self.store("dying")
+        bare = st.bare("")
+        snapshot.push(snap.parts[0], self.snap_store, bare, "dying", timeout=20)
+        Path(st.tree_dir).mkdir(parents=True, exist_ok=True)
+        (Path(st.tree_dir) / "f").write_text("data", encoding="utf-8")
+        remember(st, str(self.box.repo), NOW - 8 * 86400)
+        self.lock_file("dying").write_text("unit-dying", encoding="utf-8")
+        self.unit("unit-dying").touch()
+
+        make_room(self.store("current"), 0, NOW)
+        self.assertEqual(self.folders(), ["dying"])
+        self.assertEqual(self.snapshot_refs(), ["dying"])
+        self.assertTrue(Path(st.meta_path).exists())
+        self.assertTrue(self.lock_file("dying").exists())
+
+        self.unit("unit-dying").unlink()
+        make_room(self.store("current"), 0, NOW)
+        self.assertEqual(self.folders(), [])
+        self.assertEqual(self.snapshot_refs(), [])
+        self.assertFalse(Path(st.meta_path).exists())
+        self.assertFalse(self.lock_file("dying").exists())
 
 
 if __name__ == "__main__":

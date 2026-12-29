@@ -523,28 +523,60 @@ def _safe_unlink(path: str, *, within: str) -> None:
         pass
 
 
-def _safe_relpath_under(base: str, rel: str, *, allow_empty: bool = False) -> str:
+def _validate_relpath(rel: str, *, allow_empty: bool = False) -> Tuple[str, ...]:
     if not isinstance(rel, str) or "\x00" in rel:
         raise NotStarted(f"invalid relative path: {rel!r}")
     if rel == "":
         if allow_empty:
-            return os.path.abspath(base)
+            return ()
         raise NotStarted("empty relative path is not allowed")
     if os.path.isabs(rel) or rel.startswith("/") or "\\" in rel:
         raise NotStarted(f"path escapes worktree: {rel!r}")
-    comps = rel.split("/")
+    comps = tuple(rel.split("/"))
     if any(comp in ("", ".", "..", ".git") for comp in comps):
         raise NotStarted(f"unsafe relative path component in {rel!r}")
-    target = os.path.abspath(os.path.join(base, *comps))
-    try:
-        _assert_strictly_inside(target, base)
-    except ValueError as exc:
-        raise NotStarted(str(exc)) from exc
-    cur = os.path.abspath(base)
+    return comps
+
+
+def _resolve_layout_dir(
+    store: Store,
+    comps: Tuple[str, ...],
+    *,
+    allow_leaf_symlink: bool = False,
+) -> str:
+    if os.path.islink(store.repo_dir) or os.path.islink(store.trees_dir):
+        raise NotStarted("store ancestor directory is a symlink")
+    if os.path.islink(store.tree_dir):
+        raise _LayoutError("worktree directory is a symlink")
+
+    cur = store.tree_dir
     for comp in comps[:-1]:
         cur = os.path.join(cur, comp)
         if os.path.islink(cur):
-            raise NotStarted(f"symlink in path {rel!r}: {cur}")
+            raise _LayoutError(f"symlink in path {'/'.join(comps)!r}: {cur}")
+
+    if comps:
+        target = os.path.join(cur, comps[-1])
+        if not allow_leaf_symlink and os.path.islink(target):
+            raise _LayoutError(f"part path {'/'.join(comps)!r} is a symlink")
+    else:
+        target = store.tree_dir
+
+    real_root = os.path.realpath(store.root)
+    real_tree = os.path.realpath(store.tree_dir)
+    try:
+        _check_within(real_tree, real_root, strict=True)
+        if allow_leaf_symlink and os.path.islink(target):
+            parent_real = os.path.realpath(os.path.dirname(target))
+            _check_within(parent_real, real_tree, strict=False)
+            _check_within(parent_real, real_root, strict=True)
+        else:
+            real_target = os.path.realpath(target)
+            _check_within(real_target, real_root, strict=True)
+            if comps:
+                _check_within(real_target, real_tree, strict=True)
+    except ValueError as exc:
+        raise _LayoutError(str(exc)) from exc
     return target
 
 
@@ -560,8 +592,9 @@ def _local_git_env_vars() -> FrozenSet[str]:
     except (OSError, subprocess.SubprocessError):
         return _FALLBACK_LOCAL_GIT_VARS
     if proc.returncode != 0:
-        return frozenset()
-    return frozenset(line for line in proc.stdout.decode("utf-8", errors="replace").splitlines() if line)
+        return _FALLBACK_LOCAL_GIT_VARS
+    found = frozenset(line for line in proc.stdout.decode("utf-8", errors="replace").splitlines() if line)
+    return found or _FALLBACK_LOCAL_GIT_VARS
 
 
 def _git_proc(args: Sequence[str], *, cwd: Optional[str] = None) -> subprocess.CompletedProcess:
@@ -594,9 +627,14 @@ class Store:
         if not raw_root:
             raise ValueError("store root must not be empty")
         expanded = os.path.abspath(os.path.expanduser(raw_root))
+        real_root = os.path.realpath(expanded)
         home_raw = os.path.expanduser("~")
-        home_abs = os.path.abspath(home_raw) if home_raw != "~" else ""
-        if not expanded or expanded == os.path.sep or (home_abs and expanded == home_abs):
+        unsafe: Set[str] = {os.path.sep}
+        if home_raw != "~":
+            home_abs = os.path.abspath(home_raw)
+            unsafe.add(home_abs)
+            unsafe.add(os.path.realpath(home_abs))
+        if not expanded or expanded in unsafe or not real_root or real_root in unsafe:
             raise ValueError(f"refusing unsafe store root: {root!r}")
         self.root: str = expanded
         self.repo: str = _validate_slug(repo, "repo")
@@ -645,7 +683,9 @@ def _unit_is_active(unit: str, timeout: float = 5.0) -> bool:
     except (OSError, subprocess.SubprocessError):
         return True
     state = proc.stdout.decode("utf-8", errors="replace").strip()
-    return proc.returncode == 0 or state in ("active", "activating", "deactivating", "reloading")
+    if proc.returncode == 0:
+        return True
+    return state not in ("inactive", "failed", "unknown")
 
 
 def _wait_units_inactive(units: Sequence[str], stop_wait: float) -> Optional[str]:
@@ -762,6 +802,9 @@ def _delete_tree_entry(store: Store, repo_name: str, tree_name: str, tree_dir: s
         return set()
     removed = False
     try:
+        prev = lock.read().strip()
+        if prev and _unit_is_active(prev):
+            return set()
         _safe_rmtree(tree_dir, within=store.root)
         touched = _delete_snapshot_refs(os.path.join(store.root, repo_name), tree_name, store.root)
         _safe_unlink(meta_path, within=store.root)
@@ -773,7 +816,7 @@ def _delete_tree_entry(store: Store, repo_name: str, tree_name: str, tree_dir: s
 
 def make_room(store: Store, min_free_bytes: int, now: float) -> None:
     candidates: List[Tuple[float, str, str, str, str, str]] = []
-    if os.path.isdir(store.root) and not os.path.islink(store.root):
+    if os.path.isdir(store.root):
         try:
             repo_entries = sorted(os.listdir(store.root))
         except OSError:
@@ -786,10 +829,11 @@ def make_room(store: Store, min_free_bytes: int, now: float) -> None:
             if os.path.islink(repo_dir) or os.path.islink(trees_dir) or not os.path.isdir(trees_dir):
                 continue
             try:
-                files = sorted(os.listdir(trees_dir))
+                entries = sorted(os.listdir(trees_dir))
             except OSError:
                 continue
-            for fname in files:
+            seen_trees: Set[str] = set()
+            for fname in entries:
                 if not fname.endswith(".json"):
                     continue
                 tree_name = fname[:-5]
@@ -798,6 +842,7 @@ def make_room(store: Store, min_free_bytes: int, now: float) -> None:
                 meta_path = os.path.join(trees_dir, fname)
                 if os.path.islink(meta_path) or not os.path.isfile(meta_path):
                     continue
+                seen_trees.add(tree_name)
                 candidates.append((
                     _read_tree_used(meta_path),
                     repo_name,
@@ -805,6 +850,30 @@ def make_room(store: Store, min_free_bytes: int, now: float) -> None:
                     os.path.join(trees_dir, tree_name),
                     meta_path,
                     os.path.join(store.locks_dir, f"tree-{repo_name}-{tree_name}.lock"),
+                ))
+            for entry_name in entries:
+                if (
+                    entry_name in seen_trees
+                    or entry_name.startswith(".")
+                    or entry_name in (".", "..")
+                    or entry_name.endswith(".json")
+                    or (repo_name == store.repo and entry_name == store.tree)
+                ):
+                    continue
+                tree_dir = os.path.join(trees_dir, entry_name)
+                if os.path.islink(tree_dir) or not os.path.isdir(tree_dir):
+                    continue
+                try:
+                    used = float(os.lstat(tree_dir).st_mtime)
+                except OSError:
+                    used = 0.0
+                candidates.append((
+                    used,
+                    repo_name,
+                    entry_name,
+                    tree_dir,
+                    os.path.join(trees_dir, f"{entry_name}.json"),
+                    os.path.join(store.locks_dir, f"tree-{repo_name}-{entry_name}.lock"),
                 ))
 
     candidates.sort(key=lambda item: (item[0], item[1], item[2]))
@@ -890,17 +959,19 @@ def _git_base_args(part_dir: str, git_dir: str, empty_tree: str) -> List[str]:
 
 def _lay_out_once(
     store: Store,
-    validated_parts: Sequence[Tuple[str, str, str]],
-    validated_absent: Sequence[str],
+    validated_parts: Sequence[Tuple[str, Tuple[str, ...], str, str]],
+    validated_absent: Sequence[Tuple[str, ...]],
     clean_excludes: Sequence[str],
 ) -> None:
+    if os.path.islink(store.repo_dir) or os.path.islink(store.trees_dir):
+        raise NotStarted("store ancestor directory is a symlink")
     os.makedirs(store.trees_dir, mode=0o700, exist_ok=True)
     if os.path.islink(store.tree_dir):
         raise _LayoutError("worktree directory is a symlink")
     laid_out: List[Tuple[str, str, str, str, str, str]] = []
 
-    for part_rel, commit, head in validated_parts:
-        part_dir = _safe_relpath_under(store.tree_dir, part_rel, allow_empty=True)
+    for part_rel, comps, commit, head in validated_parts:
+        part_dir = _resolve_layout_dir(store, comps, allow_leaf_symlink=False)
         git_dir = os.path.join(part_dir, ".git")
         bare_path = store.bare(part_rel)
 
@@ -933,8 +1004,8 @@ def _lay_out_once(
         _run_git(clean_args, cwd=part_dir, label="clean")
         laid_out.append((part_rel, part_dir, git_dir, commit, head, empty_tree))
 
-    for rel in validated_absent:
-        target = _safe_relpath_under(store.tree_dir, rel, allow_empty=False)
+    for comps in validated_absent:
+        target = _resolve_layout_dir(store, comps, allow_leaf_symlink=True)
         _safe_rmtree(target, within=store.tree_dir)
         os.makedirs(target, exist_ok=True)
 
@@ -944,7 +1015,10 @@ def _lay_out_once(
         actual_head = _run_git([*g, "rev-parse", "--verify", "HEAD"], cwd=part_dir, label="rev-parse").decode("ascii").strip()
         if actual_head != commit:
             raise _LayoutError(f"HEAD mismatch in {label}: expected {commit}, got {actual_head}")
-        status = _run_git([*g, "status", "--porcelain", "--ignore-submodules=none"], cwd=part_dir, label="status").decode("utf-8", errors="replace")
+        status = _run_git(
+            [*g, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"],
+            cwd=part_dir, label="status",
+        ).decode("utf-8", errors="replace")
         if status.strip():
             raise _LayoutError(f"worktree not clean after layout in {label}: {status.strip()[:200]}")
 
@@ -961,7 +1035,7 @@ def lay_out(
     if not parts:
         raise NotStarted("no snapshot parts to lay out")
 
-    validated_parts: List[Tuple[str, str, str]] = []
+    validated_parts: List[Tuple[str, Tuple[str, ...], str, str]] = []
     for raw in parts:
         if not isinstance(raw, dict):
             raise NotStarted("invalid snapshot part entry")
@@ -970,10 +1044,11 @@ def lay_out(
             raise NotStarted(f"invalid part path: {part_rel!r}")
         if not isinstance(commit, str) or not commit or not isinstance(head, str) or not head:
             raise NotStarted(f"missing commit or head for part {part_rel!r}")
-        _safe_relpath_under(store.tree_dir, part_rel, allow_empty=True)
-        validated_parts.append((part_rel, commit, head))
+        comps = _validate_relpath(part_rel, allow_empty=True)
+        validated_parts.append((part_rel, comps, commit, head))
 
-    validated_absent = [rel for rel in absent if _safe_relpath_under(store.tree_dir, rel, allow_empty=False)]
+    validated_parts.sort(key=lambda p: (0 if p[0] == "" else p[0].count("/") + 1, p[0]))
+    validated_absent = [_validate_relpath(rel, allow_empty=False) for rel in absent]
     clean_excludes = [str(name).rstrip("/") + "/" for name in keep if str(name).rstrip("/")]
 
     first_error: Optional[str] = None
