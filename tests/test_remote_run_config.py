@@ -42,6 +42,34 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(m.root, "~/.cache/build-forge/remote")
         self.assertEqual(c.local.lock, self.box.here / ".local/state/herdr-review/runs/exclusive.lock")
 
+    def load_text(self, text: str) -> config.Config:
+        path = self.box.here / "machine-repos.toml"
+        path.write_text(text, encoding="utf-8")
+        c = load(path)
+        assert c is not None
+        return c
+
+    def test_machine_repositories(self) -> None:
+        machine = '[[machine]]\nname = "a"\nssh = "h"\nroot = "~/r"\n'
+        repos = '[[repo]]\npath = "/x"\n[[repo]]\npath = "~/y"\n'
+        c = self.load_text(machine + 'repos = ["~/y"]\n' + repos)
+        x, y = c.repos
+        self.assertEqual((c.machines[0].takes(x), c.machines[0].takes(y)), (False, True))
+        anything = self.load_text(machine + repos).machines[0]
+        self.assertEqual((anything.takes(x), anything.takes(y)), (True, True))
+
+        for value, reason in (
+            ('["/z"]', "/z"),
+            ("[]", "at least one"),
+            ('"/x"', "list of strings"),
+            ('["x"]', "absolute path"),
+        ):
+            with self.subTest(value=value):
+                with self.assertRaises(ConfigError) as caught:
+                    self.load_text(machine + f"repos = {value}\n" + repos)
+                self.assertIn("machine[0].repos", str(caught.exception))
+                self.assertIn(reason, str(caught.exception))
+
     def test_error_names_the_place(self) -> None:
         cases = (
             ("[local]\nmax_lod = 1", "max_lod"),

@@ -157,16 +157,21 @@ def _status(args: Sequence[str], *, timing: Timing) -> int:
     )
     for item in probes:
         reason = machine.unfit_reason(item)
+        only = (
+            f"; takes only {', '.join(str(path) for path in item.machine.repos)}"
+            if item.machine.repos is not None
+            else ""
+        )
         if reason is None:
             sys.stdout.write(
                 f"{item.machine.name}: fits"
                 f" (load {item.load:.1f} of {item.cpus},"
                 f" {item.memory_gib:.1f} GiB memory,"
                 f" {item.disk_gib:.1f} GiB disk,"
-                f" {item.slots_free}/{item.machine.slots} slots free)\n"
+                f" {item.slots_free}/{item.machine.slots} slots free){only}\n"
             )
         else:
-            sys.stdout.write(f"{item.machine.name}: {reason}\n")
+            sys.stdout.write(f"{item.machine.name}: {reason}{only}\n")
     _print_recent_runs()
     sys.stdout.flush()
     return 0
@@ -448,6 +453,12 @@ def _run_main(args: list[str], *, timing: Timing) -> int:
             _say(
                 f'"{target_machine.name}" did not start:'
                 " this repository is not in the config"
+            )
+            return _finish(75)
+        if not target_machine.takes(repo):
+            _say(
+                f'"{target_machine.name}" did not start:'
+                " it does not take this repository (repos of this machine in the config)"
             )
             return _finish(75)
 
@@ -749,14 +760,22 @@ def _run_main(args: list[str], *, timing: Timing) -> int:
         offload_reason = "local slot is busy"
         slot_busy = True
 
-    # Step 3: Probe all configured machines concurrently
+    # Step 3: Probe the machines that take this repository concurrently
     skipped: list[str] = []
     candidates: list[machine.Probe] = []
     fallback_reason = "no machines configured"
     if cfg.machines:
+        takers: list[config.Machine] = []
+        for target in cfg.machines:
+            if target.takes(repo):
+                takers.append(target)
+                continue
+            msg = f"{target.name}: does not take this repository"
+            _say(msg)
+            skipped.append(msg)
         repo_slug, tree_slug = worktree.names(wt)
         probes = machine.probe_all(
-            cfg.machines,
+            takers,
             repo=repo_slug,
             tree=tree_slug,
             java_home=os.environ.get("JAVA_HOME") if command.tool == "gradle" else None,

@@ -133,6 +133,45 @@ class FlowTests(unittest.TestCase):
         self.assertNotIn("hunter2", text)
         self.assertIn("build", self.box.run("status").stdout)
 
+    def restrict(self, *machines: dict[str, object]) -> None:
+        """Configure machines next to a second repository, /elsewhere, that this worktree does not belong to."""
+        self.box.config(machines=machines)
+        with self.box.config_path.open("a", encoding="utf-8") as f:
+            f.write('\n[[repo]]\npath = "/elsewhere"\ncargo = ["test"]\n')
+
+    def test_a_machine_takes_only_its_repositories(self) -> None:
+        # "picky" cannot be reached: naming the repository as the reason proves that it was not even asked
+        picky = {"name": "picky", "ssh": "unreachable.example", "repos": ["/elsewhere"]}
+        self.restrict(picky, {"name": "laptop", "repos": ["/elsewhere", str(self.box.repo)]})
+        with self.box.busy_here():
+            r = self.box.run(*BUILD)
+        self.assertIn("picky: does not take this repository", r.stderr)
+        self.assertIn('running on "laptop"', r.stderr)
+
+        self.restrict(picky)
+        with self.box.busy_here():
+            r = self.box.run(*BUILD)
+            explained = self.box.run("--explain", *BUILD)
+        self.assertIn("running here: no machine fit", r.stderr)
+        self.assertIn("picky: does not take this repository", explained.stderr)
+        self.assertIn("would run here: no machine fit", explained.stderr)
+
+    def test_on_does_not_override_the_repositories_of_a_machine(self) -> None:
+        self.restrict({"repos": ["/elsewhere"]})
+        for explain in ((), ("--explain",)):
+            with self.subTest(explain=explain):
+                r = self.box.run("--on", "laptop", *explain, *BUILD)
+                self.assertEqual((r.returncode, self.box.calls()), (75, []))
+                self.assertIn('"laptop" did not start: it does not take this repository', r.stderr)
+
+    def test_status_names_the_only_repositories(self) -> None:
+        self.restrict({"repos": ["/elsewhere"]}, {"name": "any"}, {"name": "far", "ssh": "unreachable.example", "repos": ["/elsewhere"]})
+        lines = {line.split(":")[0]: line for line in self.box.run("status").stdout.splitlines()}
+        self.assertTrue(lines["laptop"].startswith("laptop: fits"), lines["laptop"])
+        self.assertTrue(lines["laptop"].endswith("; takes only /elsewhere"), lines["laptop"])
+        self.assertTrue(lines["far"].endswith("; takes only /elsewhere"), lines["far"])
+        self.assertNotIn("takes only", lines["any"])
+
     # --- Additional edge-case and regression tests ---
 
     def test_journal_rotation_at_one_mib_and_last_spans_backup(self) -> None:
