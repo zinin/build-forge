@@ -2,6 +2,15 @@
 
 All notable changes to build-forge will be documented here.
 
+## [Unreleased]
+
+### Added
+- **Optional remote build offloading (`remote-run`):** `bin/remote-run` and the `remote_run` package offload heavy Gradle and Cargo runs over SSH to another Linux machine configured in `~/.config/build-forge/remote.toml` (example in `skills/build/references/remote.example.toml`), syncing the git worktree and initialized submodules (excluding ignored files outside the index) under the remote `root` without touching `origin`, running inside a `systemd-run --user` scope, copying configured reports back, and providing `remote-run status` and `remote-run --explain`.
+- **Claude Code `PreToolUse` hook (`claude-hooks/hooks.json`):** registered via `.claude-plugin/plugin.json` to intercept direct heavy Gradle/Cargo `Bash` invocations when `~/.config/build-forge/remote.toml` exists and ask the agent to re-run them through `remote-run`.
+
+### Changed
+- **`build-runner` protocol, `build` skill, and `tools:` allowlist:** added `Bash(remote-run:*)` to `claude-agents/build-runner.md` (expanding the allowlist to 44 entries), added the `Commands Run Through remote-run` rules to both `skills/build/references/build-runner.md` and `claude-agents/build-runner.md`, updated `skills/build/SKILL.md` to preserve `remote-run` in runner commands and never run local Daemon Recovery for builds running on another machine, and documented remote runs and Claude Code personal settings in `README.md`.
+
 ## [0.4.0] - 2026-12-01
 
 ### Added

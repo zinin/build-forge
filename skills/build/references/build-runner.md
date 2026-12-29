@@ -59,6 +59,17 @@ On harnesses without a hard tool allowlist (e.g., Antigravity, Codex, OpenCode, 
 6. **Ignore daemon registry DEBUG noise.** DEBUG-level lines like `Waiting to acquire shared lock on daemon addresses registry` are routine polling, not errors — do not report them as problems. (An ERROR-level `Timeout waiting to lock daemon addresses registry` IS an infrastructure failure — see Infrastructure Failures.)
 7. **Inspect full output on truncation.** If command output is truncated, search or read the full task output file/log to locate the root cause — do not assume the visible tail is the cause.
 
+### Commands Run Through `remote-run`
+
+`remote-run -- <build command>` runs a heavy Gradle or Cargo command on whichever of the user's machines has room for it. Its own lines start with `remote-run:`. These rules apply only to commands started through it and take precedence over the other execution rules.
+
+1. **Switch to it when a hook asks.** If a hook rejects your build command and names `remote-run`, run the same command again with `remote-run -- ` inserted right before the build tool, for example `export JAVA_HOME="<dir>" && remote-run -- ./gradlew build --console=plain`. If the shell cannot find `remote-run`, run the command without it.
+2. **The run ends with the line `remote-run: exit <code>`.** `BUILD SUCCESSFUL` appears earlier, before the reports are in place. In a waiting loop use the marker `remote-run: exit`.
+3. **The ~20-minute budget does not apply.** Another machine can take longer. Keep waiting while the output grows: `remote-run` adds a line at least every 5 minutes. After ~10 minutes without growth, stop waiting and report INFRASTRUCTURE FAILURE with Cause `orphaned background build`.
+4. **Exit code 75 means there is no result**, not that tests failed. Report INFRASTRUCTURE FAILURE with Cause `other environment issue`, the `remote-run:` lines in Details, and Recommended Action `safe to retry`.
+5. **`remote-run: running on "<machine>"` means the build is not here.** Process IDs and lock owners in its output belong to that machine: never look them up with `ps`, `jps`, or `jstack`. Every INFRASTRUCTURE FAILURE of such a run gets Recommended Action `safe to retry`, never daemon recovery. After `remote-run: running here` all the usual rules apply.
+6. **Pass on the warning** `remote-run: built files here are the old ones` in your report.
+
 ### Harness-Specific Execution
 
 Follow only the subsection for the harness you are running in and ignore the others — their waiting rules differ (Claude Code requires an `until` polling loop; Antigravity forbids it).

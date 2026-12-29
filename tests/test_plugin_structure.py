@@ -31,6 +31,7 @@ EXPECTED_BUILD_RUNNER_TOOLS = [
     "Bash(make:*)",
     "Bash(cargo:*)",
     "Bash(rustc:*)",
+    "Bash(remote-run:*)",
     "Bash(python:*)",
     "Bash(python3:*)",
     "Bash(pytest:*)",
@@ -336,6 +337,15 @@ class TestPluginStructure(unittest.TestCase):
         self.assertIn("--console=plain", text)
         self.assertIn("`-B`", text)
 
+        # Commands run through remote-run
+        for marker in (
+            "remote-run: exit",
+            'remote-run: running on "',
+            "Exit code 75",
+            "at least every 5 minutes",
+        ):
+            self.assertIn(marker, text)
+
         # Preserved stack sections and report formats
         for marker in (
             "## Gradle Stacks",
@@ -399,6 +409,10 @@ class TestPluginStructure(unittest.TestCase):
         # Harness-agnostic limitation wording
         self.assertNotIn("other Claude sessions", text)
         self.assertIn("other agent sessions", text)
+
+        # remote-run guidance
+        self.assertIn('remote-run: running on "', text)
+        self.assertIn("never run the Daemon Recovery Procedure for it", text)
 
     def test_all_skills_frontmatter_match_directory_name(self):
         skills_dir = REPO_ROOT / "skills"
@@ -602,6 +616,10 @@ class TestPluginStructure(unittest.TestCase):
             "~/.agents/skills/",
             "claude-agents/build-runner.md",
             "skills/build/references/build-runner.md",
+            "Bash(remote-run:*)",
+            '"autoMode"',
+            "remote.example.toml",
+            "remote-run status",
         ):
             self.assertIn(marker, readme, "Missing %r in README.md" % (marker,))
 

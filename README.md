@@ -219,16 +219,73 @@ settings (the background-build polling protocol relies on Claude Code ≥ 2.1.21
   Keep the Gradle daemon enabled — never pass `--no-daemon`: it does not prevent lock
   contention and contradicts current Gradle guidance.
 
+### Heavy runs on another machine (optional)
+
+`remote-run -- <build command>` (shipped in `bin/remote-run`, placed on `PATH` by Claude
+Code) offloads heavy Gradle or Cargo commands over SSH to whichever of your own machines
+has room for them. By default the first heavy run stays on the local machine and
+concurrent heavy runs go to the first configured machine that fits (reachable over SSH,
+free slot, load below limit, enough free memory and disk, not on battery, and matching
+`JAVA_HOME` when set). If no remote machine fits, the build runs locally instead. Output
+streams live with remote paths rewritten to local paths, configured report directories are
+copied back on both success and failure, and exit code `75` reports a missing result
+(lost connection, timeout, or `--on` target unavailable) that is safe to retry. In Claude
+Code, a `PreToolUse` hook (`claude-hooks/hooks.json`) intercepts direct heavy build calls
+and asks the agent to re-run them through `remote-run`.
+
+- **Requirements:**
+  - **Local machine:** Linux, Python 3.11+ (`tomllib`), `git` 2.41+, and OpenSSH (`ssh`).
+    (Outside Linux or on Python older than 3.11, remote offloading is disabled and
+    `remote-run` falls back locally; the rest of the plugin still runs on Python 3.9+.)
+  - **Remote machine:** Linux, Python 3.9+, `git` 2.41+, `tar`, and a `systemd` user
+    manager (`systemd-run --user`) so cancelled or disconnected runs leave no lingering
+    processes. Nothing from this repository needs to be installed on the remote machine.
+- **Configuration:** `~/.config/build-forge/remote.toml`. When this file is absent, the
+  feature is off (the hook passes everything through, and `remote-run` runs commands
+  locally). Start from [skills/build/references/remote.example.toml](skills/build/references/remote.example.toml).
+  **Only the user edits this file** — agents must never modify it, since it lists the
+  trusted machines and repositories.
+- **What is sent and where:** `remote-run` snapshots the current git worktree and its
+  initialized submodules — tracked files, untracked non-ignored files, and any ignored
+  files already in the index, excluding ignored files outside the index — without modifying
+  your worktree, index, or branches. Snapshots are pushed over SSH only into isolated bare
+  repositories and per-worktree directories under the remote machine's `root` (for example
+  `~/.cache/build-forge/remote/<repo>/git/…` and `<root>/<repo>/trees/<worktree>/`),
+  **never to `origin`** (neither for the repository nor for any submodule). Only configured
+  report directories are copied back; built files (such as JARs or Cargo artifacts) stay on
+  the remote machine and `remote-run` warns that local built files are the old ones.
+- **Inspecting machines and decisions:**
+  - `remote-run status` — shows local load and slot state, probes every configured machine,
+    and lists recent runs.
+  - `remote-run --explain -- <command>` — shows where the command would run and why without
+    sending files or starting a build.
+- **Removing everything from a remote machine:** all remote repositories, worktrees, and
+  locks live inside that machine's `root` directory (stale worktrees are also pruned
+  automatically after 7 days or when disk space drops below `min_free_disk_gib`). To remove
+  everything `remote-run` stored on the remote machine, delete its `root` directory (for
+  example `rm -rf ~/.cache/build-forge/remote`). Shared `~/.gradle` and `~/.cargo` caches
+  are never touched by `remote-run`.
+- **Claude Code personal settings:** merge the following into `~/.claude/settings.json`
+  (replacing `laptop.example` with your machine's SSH host or alias) so Claude Code can
+  invoke `remote-run` without per-call prompts and auto mode recognizes your own machine:
+
+  ```json
+  {
+    "permissions": { "allow": ["Bash(remote-run:*)"] },
+    "autoMode": { "environment": ["$defaults", "laptop.example is my own machine. remote-run sends the working trees of the repositories listed in ~/.config/build-forge/remote.toml there to build and test them."] }
+  }
+  ```
+
 ## Notes
 
 - **Build runner model & layout:**
   - In Claude Code, `.claude-plugin/plugin.json` registers `./claude-agents/build-runner.md`
-    (`build-forge:build-runner`) on `model: haiku` with a 43-entry build/read-only `tools:`
-    allowlist (including `./gradlew`, `gradle`, `./mvnw`, `mvn`, `cargo`, `tsc`, `vue-tsc`,
-    `eslint`, `prettier`, `flake8`, `pylint`, `/usr/libexec/java_home`, and standard
-    Node/Go/Python/JVM tools). Change `model:` in a fork (or use `claude --plugin-dir`) if
-    you prefer another model — editing the installed marketplace cache does not persist across
-    updates.
+    (`build-forge:build-runner`) on `model: haiku` with a 44-entry build/read-only `tools:`
+    allowlist (including `./gradlew`, `gradle`, `./mvnw`, `mvn`, `cargo`, `remote-run`,
+    `tsc`, `vue-tsc`, `eslint`, `prettier`, `flake8`, `pylint`, `/usr/libexec/java_home`,
+    and standard Node/Go/Python/JVM tools). Change `model:` in a fork (or use
+    `claude --plugin-dir`) if you prefer another model — editing the installed marketplace
+    cache does not persist across updates.
   - In Antigravity, `skills/build/SKILL.md` dispatches `invoke_subagent(TypeName: "self", Model: "flash", Role: "Build Runner", ...)`
     with a prompt that gives the runner the absolute path of `skills/build/references/build-runner.md`
     to read in full and carries the protocol's Non-Destructive Contract verbatim (the full
