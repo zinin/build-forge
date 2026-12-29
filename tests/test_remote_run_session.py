@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -831,6 +833,172 @@ class SessionTests(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 p.kill()
                 p.wait(timeout=2.0)
+
+    def test_tilde_java_home_in_machine_env_is_expanded_for_build(self) -> None:
+        jdk_ok = self.box.there / "jdk-ok"
+        jdk_java = jdk_ok / "bin" / "java"
+        jdk_java.parent.mkdir(parents=True, exist_ok=True)
+        jdk_java.write_text(
+            '#!/bin/sh\necho \'openjdk version "25.0.1"\' >&2\n',
+            encoding="utf-8",
+        )
+        jdk_java.chmod(0o755)
+        self.box.write("print-env", "")
+        self.box.config(machine={"env": {"JAVA_HOME": "~/jdk-ok"}})
+        r = self.on()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"JAVA_HOME={jdk_ok}\n", r.stdout)
+        self.assertNotIn("JAVA_HOME=~/jdk-ok\n", r.stdout)
+
+    def test_nonzero_toolchain_probe_refuses_before_start(self) -> None:
+        # Case 1: remote cargo +nightly --version exits non-zero (missing Rust toolchain)
+        bad_cargo = self.box.there / "bin" / "cargo"
+        bad_cargo.write_text(
+            "#!/bin/sh\n"
+            'echo "error: toolchain \'nightly\' is not installed" >&2\n'
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        bad_cargo.chmod(0o755)
+        r_cargo = self.on("cargo", "+nightly", "test")
+        self.assertEqual((r_cargo.returncode, self.box.calls()), (75, []))
+        self.assertRegex(
+            r_cargo.stderr,
+            r'"laptop" did not start: .*cargo --version failed \(exit 1\).*nightly',
+        )
+
+        # Case 2: remote java -version exits non-zero (broken JDK)
+        bad_java = self.box.there / "bin" / "java"
+        bad_java.write_text(
+            "#!/bin/sh\n"
+            'echo "Error: could not open jvm.cfg" >&2\n'
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        bad_java.chmod(0o755)
+        r_java = self.on("./gradlew", "build")
+        self.assertEqual((r_java.returncode, self.box.calls()), (75, []))
+        self.assertRegex(
+            r_java.stderr,
+            r'"laptop" did not start: .*java -version failed \(exit 1\).*jvm\.cfg',
+        )
+
+    def test_machine_env_path_used_by_probe_and_remote_setup(self) -> None:
+        real_git = shutil.which("git")
+        self.assertIsNotNone(real_git)
+        assert real_git is not None
+
+        stub_calls = self.box.there / "stub-git-calls"
+        stub_git = self.box.there / "bin" / "git"
+        stub_git.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            f"with open({str(stub_calls)!r}, 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "args = sys.argv[1:]\n"
+            "if '--version' in args:\n"
+            "    sys.stdout.write('git version 2.39.0\\n')\n"
+            "    sys.exit(0)\n"
+            "if any(a.startswith('--attr-source') for a in args):\n"
+            "    sys.stderr.write(\"error: unknown option 'attr-source'\\n\")\n"
+            "    sys.exit(129)\n"
+            f"os.execv({real_git!r}, [{real_git!r}, *args])\n",
+            encoding="utf-8",
+        )
+        stub_git.chmod(0o755)
+
+        modern_bin = self.box.there / "modern-git-bin"
+        modern_bin.mkdir(parents=True, exist_ok=True)
+        (modern_bin / "git").symlink_to(real_git)
+
+        # Without machine.env PATH override, probe sees stub git 2.39.0 and rejects
+        p_old = helper.probe(
+            {
+                "root": str(self.box.there / "cache"),
+                "slots": 1,
+                "repo": "",
+                "tree": "",
+                "java_home": None,
+                "env": {
+                    "HOME": str(self.box.there),
+                    "PATH": os.pathsep.join([str(self.box.there / "bin"), "/usr/bin", "/bin"]),
+                    "BUILD_FORGE_POWER_SUPPLY": str(self.box.there / "power_supply"),
+                },
+            }
+        )
+        self.assertEqual(p_old["git"], "2.39.0")
+        self.assertIn(
+            "2.41",
+            machine.unfit_reason(
+                machine.Probe(
+                    machine=Machine(name="laptop", ssh="laptop.example", root=str(self.box.there / "cache")),
+                    git=p_old["git"],
+                )
+            )
+            or "",
+        )
+
+        if stub_calls.exists():
+            stub_calls.unlink()
+
+        remote_path = os.pathsep.join(
+            [
+                str(modern_bin),
+                str(self.box.there / "bin"),
+                str(Path(sys.executable).resolve().parent),
+                str(Path(real_git).resolve().parent),
+                "/usr/local/bin",
+                "/usr/bin",
+                "/bin",
+            ]
+        )
+        self.box.config(machine={"env": {"PATH": remote_path}})
+
+        # `--on laptop` runs probe AND remote helper setup end-to-end using machine.env["PATH"]
+        r = self.on()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.box.calls(), [str(self.box.tree())])
+        self.assertFalse(
+            stub_calls.exists(),
+            f"stub git on default PATH should not have been called: "
+            f"{stub_calls.read_text(encoding='utf-8') if stub_calls.exists() else ''}",
+        )
+
+    def test_fresh_runs_before_make_room_and_clears_stale_metadata(self) -> None:
+        tree_dir = self.box.tree()
+        meta_path = tree_dir.with_suffix(".json")
+        cache_file = tree_dir / "build" / "cache"
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text("stale-cache", encoding="utf-8")
+        meta_path.write_text('{"path":"/old","used":1,"bytes":123}\n', encoding="utf-8")
+
+        # Case 1: --fresh followed by a failing `before` hook wipes cache and clears stale <tree>.json
+        self.box.config(repo={"before": ["false"]})
+        r = self.on(extra_opts=("--fresh",))
+        self.assertEqual(r.returncode, 75)
+        self.assertFalse(cache_file.exists(), "--fresh must wipe stale tree contents")
+        self.assertFalse(meta_path.exists(), "stale <tree>.json must stay removed when run fails at before")
+        self.assertTrue(tree_dir.is_dir())
+
+        # Case 2: --fresh runs BEFORE make_room() (wiping tree_dir + meta_path even if make_room refuses)
+        meta_path.write_text('{"path":"/old","used":1,"bytes":123}\n', encoding="utf-8")
+        with self.box.path_env():
+            cfg = config.load()
+            assert cfg is not None
+            wt = worktree.find(self.box.repo)
+            assert wt is not None
+            repo = cfg.repo_for(wt)
+            assert repo is not None
+            cmd = commands.resolve(["./gradlew", "build"], self.box.repo, wt.root)
+            with tempfile.TemporaryDirectory() as tmp:
+                snap = snapshot.take(wt, Path(tmp))
+                job = session.Job(wt, repo, cmd, self.box.repo, snap, Path(tmp), fresh=True)
+                tight_machine = replace(cfg.machines[0], min_free_disk_gib=1_000_000.0)
+                outcome = session.run_on(tight_machine, job, FAST, lambda _s: None)
+        self.assertEqual(outcome.state, "not started")
+        self.assertIn("disk", outcome.reason.lower())
+        self.assertFalse(tree_dir.exists(), "--fresh must wipe tree_dir before make_room()")
+        self.assertFalse(meta_path.exists(), "--fresh must clear stale <tree>.json before make_room()")
 
 
 if __name__ == "__main__":

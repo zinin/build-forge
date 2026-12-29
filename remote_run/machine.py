@@ -318,26 +318,30 @@ def probe_all(
         threading.Thread(target=_probe_one, args=(idx, machine), daemon=True)
         for idx, machine in enumerate(machines)
     ]
-    for thread in threads:
-        thread.start()
+    try:
+        for thread in threads:
+            thread.start()
 
-    for thread in threads:
-        remaining = max(0.0, deadline - time.monotonic())
-        thread.join(timeout=remaining)
+        for thread in threads:
+            remaining = max(0.0, deadline - time.monotonic())
+            thread.join(timeout=remaining)
+    finally:
+        to_kill: list[_SlotProc] = []
+        with state_lock:
+            for idx, thread in enumerate(threads):
+                if thread.is_alive():
+                    timed_out[idx] = True
+                    slot = slots[idx]
+                    if slot is not None:
+                        to_kill.append(slot)
+                elif thread.ident is None:
+                    timed_out[idx] = True
 
-    to_kill: list[_SlotProc] = []
-    with state_lock:
-        for idx, thread in enumerate(threads):
-            if thread.is_alive():
-                timed_out[idx] = True
-                slot = slots[idx]
-                if slot is not None:
-                    to_kill.append(slot)
+        _terminate_many(to_kill)
 
-    _terminate_many(to_kill)
-
-    for thread in threads:
-        thread.join(timeout=2.0)
+        for thread in threads:
+            if thread.ident is not None:
+                thread.join(timeout=2.0)
 
     final: list[Probe] = []
     for idx, machine in enumerate(machines):

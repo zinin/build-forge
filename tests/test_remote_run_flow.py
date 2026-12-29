@@ -604,6 +604,30 @@ class FlowTests(unittest.TestCase):
         self.assertIn("exit ?", status.stdout)
         self.assertNotIn("exit None", status.stdout)
 
+    def test_keyboard_interrupt_during_probing_exits_130_cleanly(self) -> None:
+        orig_cwd = os.getcwd()
+        os.chdir(self.box.repo)
+        try:
+            env = {
+                "HOME": str(self.box.here),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+            }
+            for argv in (list(BUILD), ["--on", "laptop", *BUILD]):
+                with self.subTest(argv=argv):
+                    stderr_buf = io.StringIO()
+                    with (
+                        mock.patch.dict(os.environ, env),
+                        self.box.busy_here(),
+                        mock.patch.object(machine, "probe_all", side_effect=KeyboardInterrupt),
+                        mock.patch("sys.stderr", stderr_buf),
+                    ):
+                        rc = cli.main(argv, timing=FAST)
+                    self.assertEqual(rc, 130)
+                    self.assertEqual(stderr_buf.getvalue().splitlines()[-1], "remote-run: exit 130")
+        finally:
+            os.chdir(orig_cwd)
+
 
 if __name__ == "__main__":
     unittest.main()

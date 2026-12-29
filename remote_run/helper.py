@@ -590,9 +590,24 @@ def _resolve_layout_dir(
     return target
 
 
-@functools.lru_cache(maxsize=1)
-def _local_git_env_vars() -> FrozenSet[str]:
-    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+def _overlay_env(raw_env: Any) -> Dict[str, str]:
+    merged = dict(os.environ)
+    if isinstance(raw_env, dict):
+        for key, value in raw_env.items():
+            merged[str(key)] = str(value)
+    return merged
+
+
+_LOCAL_GIT_ENV_VARS_CACHE: Dict[str, FrozenSet[str]] = {}
+
+
+def _local_git_env_vars(env: Optional[Mapping[str, str]] = None) -> FrozenSet[str]:
+    base_env: Mapping[str, str] = os.environ if env is None else env
+    path_key = str(base_env.get("PATH", ""))
+    cached = _LOCAL_GIT_ENV_VARS_CACHE.get(path_key)
+    if cached is not None:
+        return cached
+    clean_env = {str(k): str(v) for k, v in base_env.items() if not str(k).startswith("GIT_")}
     try:
         proc = subprocess.run(
             ["git", "rev-parse", "--local-env-vars"],
@@ -604,21 +619,41 @@ def _local_git_env_vars() -> FrozenSet[str]:
     if proc.returncode != 0:
         return _FALLBACK_LOCAL_GIT_VARS
     found = frozenset(line for line in proc.stdout.decode("utf-8", errors="replace").splitlines() if line)
-    return found or _FALLBACK_LOCAL_GIT_VARS
+    if not found:
+        return _FALLBACK_LOCAL_GIT_VARS
+    if len(_LOCAL_GIT_ENV_VARS_CACHE) >= 32:
+        _LOCAL_GIT_ENV_VARS_CACHE.clear()
+    _LOCAL_GIT_ENV_VARS_CACHE[path_key] = found
+    return found
 
 
-def _git_proc(args: Sequence[str], *, cwd: Optional[str] = None) -> subprocess.CompletedProcess:
-    strip = _local_git_env_vars()
-    env = {k: v for k, v in os.environ.items() if k not in strip}
+_local_git_env_vars.cache_clear = _LOCAL_GIT_ENV_VARS_CACHE.clear  # type: ignore[attr-defined]
+
+
+def _git_proc(
+    args: Sequence[str],
+    *,
+    cwd: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> subprocess.CompletedProcess:
+    base_env: Mapping[str, str] = os.environ if env is None else env
+    strip = _local_git_env_vars(base_env)
+    clean_env = {str(k): str(v) for k, v in base_env.items() if str(k) not in strip}
     return subprocess.run(
-        ["git", *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+        ["git", *args], cwd=cwd, env=clean_env, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
     )
 
 
-def _run_git(args: Sequence[str], *, cwd: Optional[str] = None, label: str = "git") -> bytes:
+def _run_git(
+    args: Sequence[str],
+    *,
+    cwd: Optional[str] = None,
+    label: str = "git",
+    env: Optional[Mapping[str, str]] = None,
+) -> bytes:
     try:
-        proc = _git_proc(args, cwd=cwd)
+        proc = _git_proc(args, cwd=cwd, env=env)
     except OSError as exc:
         raise _LayoutError(f"git {label} failed: {exc}") from exc
     if proc.returncode != 0:
@@ -666,7 +701,7 @@ class Store:
         digest = hashlib.sha256(part.encode("utf-8", errors="surrogateescape")).hexdigest()
         return os.path.join(self.git_dir, f"part-{digest}.git")
 
-    def bare(self, part: str) -> str:
+    def bare(self, part: str, *, env: Optional[Mapping[str, str]] = None) -> str:
         path = self.bare_path(part)
         _assert_strictly_inside(path, self.root)
         if not (os.path.isfile(os.path.join(path, "HEAD")) and os.path.isdir(os.path.join(path, "objects"))):
@@ -675,18 +710,26 @@ class Store:
                 _run_git(
                     ["-c", "core.hooksPath=" + os.devnull, "-c", "init.templateDir=", "init", "--bare", "-q", path],
                     label="init --bare",
+                    env=env,
                 )
-                _run_git(["--git-dir=" + path, "config", "core.hooksPath", os.devnull], label="config")
-                _run_git(["--git-dir=" + path, "config", "receive.autogc", "false"], label="config")
+                _run_git(["--git-dir=" + path, "config", "core.hooksPath", os.devnull], label="config", env=env)
+                _run_git(["--git-dir=" + path, "config", "receive.autogc", "false"], label="config", env=env)
             except _LayoutError as exc:
                 raise NotStarted(str(exc)) from exc
         return path
 
 
-def _unit_is_active(unit: str, timeout: float = 5.0) -> bool:
+def _unit_is_active(
+    unit: str,
+    timeout: float = 5.0,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> bool:
+    cmd_env = None if env is None else {str(k): str(v) for k, v in env.items()}
     try:
         proc = subprocess.run(
             ["systemctl", "--user", "is-active", "--", unit],
+            env=cmd_env,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             timeout=max(0.2, min(5.0, timeout)), check=False,
         )
@@ -698,7 +741,12 @@ def _unit_is_active(unit: str, timeout: float = 5.0) -> bool:
     return state not in ("inactive", "failed", "unknown")
 
 
-def _wait_units_inactive(units: Sequence[str], stop_wait: float) -> Optional[str]:
+def _wait_units_inactive(
+    units: Sequence[str],
+    stop_wait: float,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[str]:
     pending = list(units)
     if not pending:
         return None
@@ -706,7 +754,7 @@ def _wait_units_inactive(units: Sequence[str], stop_wait: float) -> Optional[str
     while True:
         still_active = [
             prev for prev in pending
-            if _unit_is_active(prev, timeout=max(0.5, deadline - time.monotonic()))
+            if _unit_is_active(prev, timeout=max(0.5, deadline - time.monotonic()), env=env)
         ]
         if not still_active:
             return None
@@ -717,7 +765,14 @@ def _wait_units_inactive(units: Sequence[str], stop_wait: float) -> Optional[str
         time.sleep(min(0.05, remaining))
 
 
-def reserve(store: Store, slots: int, unit: str, stop_wait: float) -> List[FileLock]:
+def reserve(
+    store: Store,
+    slots: int,
+    unit: str,
+    stop_wait: float,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> List[FileLock]:
     tree_lock = FileLock(store.tree_lock_path)
     if not tree_lock.acquire(wait=0):
         raise NotStarted(f"worktree {store.tree} is busy")
@@ -738,7 +793,7 @@ def reserve(store: Store, slots: int, unit: str, stop_wait: float) -> List[FileL
             if prev and prev != unit and prev not in prev_units:
                 prev_units.append(prev)
 
-        still_running = _wait_units_inactive(prev_units, stop_wait)
+        still_running = _wait_units_inactive(prev_units, stop_wait, env=env)
         if still_running is not None:
             raise NotStarted(f"previous run ({still_running}) is still active after {stop_wait:g} s")
 
@@ -765,7 +820,13 @@ def _iter_bare_repos(git_root: str) -> List[str]:
     return found
 
 
-def _delete_snapshot_refs(repo_dir: str, tree_name: str, within: str) -> Set[str]:
+def _delete_snapshot_refs(
+    repo_dir: str,
+    tree_name: str,
+    within: str,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> Set[str]:
     touched: Set[str] = set()
     git_root = os.path.join(repo_dir, "git")
     if not os.path.isdir(git_root) or os.path.islink(git_root):
@@ -774,20 +835,25 @@ def _delete_snapshot_refs(repo_dir: str, tree_name: str, within: str) -> Set[str
     ref = f"refs/snapshots/{tree_name}"
     for bare_dir in _iter_bare_repos(git_root):
         _assert_strictly_inside(bare_dir, within)
-        if _git_proc(["--git-dir=" + bare_dir, "show-ref", "--verify", "-q", ref]).returncode == 0:
-            if _git_proc(["--git-dir=" + bare_dir, "update-ref", "-d", ref]).returncode == 0:
+        if _git_proc(["--git-dir=" + bare_dir, "show-ref", "--verify", "-q", ref], env=env).returncode == 0:
+            if _git_proc(["--git-dir=" + bare_dir, "update-ref", "-d", ref], env=env).returncode == 0:
                 touched.add(bare_dir)
     return touched
 
 
-def _gc_auto_bares(bares: Set[str], within: str) -> None:
+def _gc_auto_bares(
+    bares: Set[str],
+    within: str,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> None:
     for bare_dir in sorted(bares):
         try:
             _assert_strictly_inside(bare_dir, within)
         except ValueError:
             continue
         if os.path.isdir(bare_dir):
-            _git_proc(["--git-dir=" + bare_dir, "gc", "--auto", "-q"])
+            _git_proc(["--git-dir=" + bare_dir, "gc", "--auto", "-q"], env=env)
 
 
 def _read_tree_used(meta_path: str) -> float:
@@ -806,17 +872,26 @@ def _read_tree_used(meta_path: str) -> float:
         return 0.0
 
 
-def _delete_tree_entry(store: Store, repo_name: str, tree_name: str, tree_dir: str, meta_path: str, lock_path: str) -> Set[str]:
+def _delete_tree_entry(
+    store: Store,
+    repo_name: str,
+    tree_name: str,
+    tree_dir: str,
+    meta_path: str,
+    lock_path: str,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> Set[str]:
     lock = FileLock(lock_path)
     if not lock.acquire(wait=0):
         return set()
     removed = False
     try:
         prev = lock.read().strip()
-        if prev and _unit_is_active(prev):
+        if prev and _unit_is_active(prev, env=env):
             return set()
         _safe_rmtree(tree_dir, within=store.root)
-        touched = _delete_snapshot_refs(os.path.join(store.root, repo_name), tree_name, store.root)
+        touched = _delete_snapshot_refs(os.path.join(store.root, repo_name), tree_name, store.root, env=env)
         _safe_unlink(meta_path, within=store.root)
         removed = True
         return touched
@@ -824,7 +899,13 @@ def _delete_tree_entry(store: Store, repo_name: str, tree_name: str, tree_dir: s
         lock.release(remove=removed)
 
 
-def make_room(store: Store, min_free_bytes: int, now: float) -> None:
+def make_room(
+    store: Store,
+    min_free_bytes: int,
+    now: float,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> None:
     candidates: List[Tuple[float, str, str, str, str, str]] = []
     if os.path.isdir(store.root):
         try:
@@ -892,10 +973,10 @@ def make_room(store: Store, min_free_bytes: int, now: float) -> None:
     touched: Set[str] = set()
     for entry in candidates:
         if now - entry[0] > _TREE_MAX_AGE_SECONDS:
-            touched.update(_delete_tree_entry(store, *entry[1:]))
+            touched.update(_delete_tree_entry(store, *entry[1:], env=env))
         else:
             remaining.append(entry)
-    _gc_auto_bares(touched, store.root)
+    _gc_auto_bares(touched, store.root, env=env)
 
     touched2: Set[str] = set()
     try:
@@ -903,8 +984,8 @@ def make_room(store: Store, min_free_bytes: int, now: float) -> None:
             for entry in remaining:
                 if _disk_free_bytes(store.root) >= min_free_bytes:
                     break
-                touched2.update(_delete_tree_entry(store, *entry[1:]))
-        _gc_auto_bares(touched2, store.root)
+                touched2.update(_delete_tree_entry(store, *entry[1:], env=env))
+        _gc_auto_bares(touched2, store.root, env=env)
         free = _disk_free_bytes(store.root)
     except OSError as exc:
         raise NotStarted(f"cannot check free disk space in {store.root}: {exc}") from exc
@@ -972,6 +1053,8 @@ def _lay_out_once(
     validated_parts: Sequence[Tuple[str, Tuple[str, ...], str, str]],
     validated_absent: Sequence[Tuple[str, ...]],
     clean_excludes: Sequence[str],
+    *,
+    env: Optional[Mapping[str, str]] = None,
 ) -> None:
     if os.path.islink(store.repo_dir) or os.path.islink(store.trees_dir):
         raise NotStarted("store ancestor directory is a symlink")
@@ -983,7 +1066,7 @@ def _lay_out_once(
     for part_rel, comps, commit, head in validated_parts:
         part_dir = _resolve_layout_dir(store, comps, allow_leaf_symlink=False)
         git_dir = os.path.join(part_dir, ".git")
-        bare_path = store.bare(part_rel)
+        bare_path = store.bare(part_rel, env=env)
 
         if os.path.islink(git_dir) or (os.path.lexists(git_dir) and not os.path.isdir(git_dir)):
             raise _LayoutError(f"corrupted .git entry in {part_rel or 'root'}")
@@ -993,25 +1076,26 @@ def _lay_out_once(
             _run_git(
                 ["-c", "core.hooksPath=" + os.devnull, "-c", "init.templateDir=", "init", "-q", part_dir],
                 label="init",
+                env=env,
             )
-            _run_git(["--git-dir=" + git_dir, "config", "core.autocrlf", "false"], label="config")
+            _run_git(["--git-dir=" + git_dir, "config", "core.autocrlf", "false"], label="config", env=env)
 
         _write_alternates(git_dir, os.path.join(bare_path, "objects"))
         _remove_stale_git_locks(git_dir, within=store.root)
-        empty_tree = _run_git(["--git-dir=" + git_dir, "hash-object", "-t", "tree", os.devnull], cwd=part_dir, label="hash-object").decode("ascii").strip()
+        empty_tree = _run_git(["--git-dir=" + git_dir, "hash-object", "-t", "tree", os.devnull], cwd=part_dir, label="hash-object", env=env).decode("ascii").strip()
         g = _git_base_args(part_dir, git_dir, empty_tree)
 
-        _run_git([*g, "fetch", "-q", "--force", "--prune", "--no-write-fetch-head", bare_path, "+refs/tags/*:refs/tags/*"], cwd=part_dir, label="fetch")
-        if _git_proc([*g, "rev-parse", "--verify", "-q", "refs/remote-run/snapshot^{commit}"], cwd=part_dir).returncode == 0:
-            _run_git([*g, "reset", "-q", "--mixed", "refs/remote-run/snapshot"], cwd=part_dir, label="reset")
+        _run_git([*g, "fetch", "-q", "--force", "--prune", "--no-write-fetch-head", bare_path, "+refs/tags/*:refs/tags/*"], cwd=part_dir, label="fetch", env=env)
+        if _git_proc([*g, "rev-parse", "--verify", "-q", "refs/remote-run/snapshot^{commit}"], cwd=part_dir, env=env).returncode == 0:
+            _run_git([*g, "reset", "-q", "--mixed", "refs/remote-run/snapshot"], cwd=part_dir, label="reset", env=env)
 
-        _run_git([*g, "checkout", "-q", "--force", "--detach", commit], cwd=part_dir, label="checkout")
-        _run_git([*g, "update-ref", "refs/remote-run/snapshot", commit], cwd=part_dir, label="update-ref")
+        _run_git([*g, "checkout", "-q", "--force", "--detach", commit], cwd=part_dir, label="checkout", env=env)
+        _run_git([*g, "update-ref", "refs/remote-run/snapshot", commit], cwd=part_dir, label="update-ref", env=env)
 
         clean_args = [*g, "clean", "-ffdxq"]
         for exc_pat in clean_excludes:
             clean_args.extend(["-e", exc_pat])
-        _run_git(clean_args, cwd=part_dir, label="clean")
+        _run_git(clean_args, cwd=part_dir, label="clean", env=env)
         laid_out.append((part_rel, part_dir, git_dir, commit, head, empty_tree))
 
     for comps in validated_absent:
@@ -1022,18 +1106,18 @@ def _lay_out_once(
     for part_rel, part_dir, git_dir, commit, _head, empty_tree in laid_out:
         g = _git_base_args(part_dir, git_dir, empty_tree)
         label = part_rel or "root"
-        actual_head = _run_git([*g, "rev-parse", "--verify", "HEAD"], cwd=part_dir, label="rev-parse").decode("ascii").strip()
+        actual_head = _run_git([*g, "rev-parse", "--verify", "HEAD"], cwd=part_dir, label="rev-parse", env=env).decode("ascii").strip()
         if actual_head != commit:
             raise _LayoutError(f"HEAD mismatch in {label}: expected {commit}, got {actual_head}")
         status = _run_git(
             [*g, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"],
-            cwd=part_dir, label="status",
+            cwd=part_dir, label="status", env=env,
         ).decode("utf-8", errors="replace")
         if status.strip():
             raise _LayoutError(f"worktree not clean after layout in {label}: {status.strip()[:200]}")
 
     for _part_rel, part_dir, git_dir, _commit, head, empty_tree in laid_out:
-        _run_git([*_git_base_args(part_dir, git_dir, empty_tree), "reset", "-q", "--mixed", head], cwd=part_dir, label="reset")
+        _run_git([*_git_base_args(part_dir, git_dir, empty_tree), "reset", "-q", "--mixed", head], cwd=part_dir, label="reset", env=env)
 
 
 def lay_out(
@@ -1041,6 +1125,8 @@ def lay_out(
     parts: Sequence[dict],
     absent: Sequence[str],
     keep: Sequence[str],
+    *,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Optional[str]:
     if not parts:
         raise NotStarted("no snapshot parts to lay out")
@@ -1064,7 +1150,7 @@ def lay_out(
     first_error: Optional[str] = None
     for attempt in (1, 2):
         try:
-            _lay_out_once(store, validated_parts, validated_absent, clean_excludes)
+            _lay_out_once(store, validated_parts, validated_absent, clean_excludes, env=env)
             return first_error
         except (_LayoutError, OSError) as exc:
             reason = str(exc).strip() or "layout failed"
@@ -1188,6 +1274,17 @@ def _parse_jdk_major(text: str) -> Optional[str]:
     return None
 
 
+def _proc_detail(stderr: bytes, stdout: bytes) -> str:
+    raw = (
+        stderr.decode("utf-8", errors="replace").strip()
+        or stdout.decode("utf-8", errors="replace").strip()
+    )
+    if not raw:
+        return ""
+    collapsed = "; ".join(line.strip() for line in raw.splitlines() if line.strip())
+    return collapsed[:200]
+
+
 def toolchain(
     tool: str,
     argv: Sequence[str],
@@ -1216,10 +1313,14 @@ def toolchain(
             )
         except (FileNotFoundError, PermissionError) as exc:
             raise NotStarted("cargo not found") from exc
-        except (OSError, subprocess.SubprocessError):
-            return None
+        except subprocess.TimeoutExpired as exc:
+            raise NotStarted("cargo --version timed out") from exc
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise NotStarted(f"cargo --version failed: {exc}") from exc
         if proc.returncode != 0:
-            return None
+            detail = _proc_detail(proc.stderr, proc.stdout)
+            suffix = f": {detail}" if detail else ""
+            raise NotStarted(f"cargo --version failed (exit {proc.returncode}){suffix}")
         text = (
             proc.stdout.decode("utf-8", errors="replace")
             + "\n"
@@ -1252,10 +1353,14 @@ def toolchain(
             )
         except (FileNotFoundError, PermissionError) as exc:
             raise NotStarted("java not found") from exc
-        except (OSError, subprocess.SubprocessError):
-            return None
+        except subprocess.TimeoutExpired as exc:
+            raise NotStarted("java -version timed out") from exc
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise NotStarted(f"java -version failed: {exc}") from exc
         if proc.returncode != 0:
-            return None
+            detail = _proc_detail(proc.stderr, proc.stdout)
+            suffix = f": {detail}" if detail else ""
+            raise NotStarted(f"java -version failed (exit {proc.returncode}){suffix}")
         text = (
             proc.stderr.decode("utf-8", errors="replace")
             + "\n"
@@ -1539,6 +1644,7 @@ def _run_mode() -> None:
 
     locks: List[FileLock] = []
     store: Optional[Store] = None
+    setup_env: Dict[str, str] = dict(os.environ)
     bares: Dict[str, str] = {}
     laid_out = False
     source = ""
@@ -1573,19 +1679,22 @@ def _run_mode() -> None:
             max_minutes = float(raw_max)
             if not math.isfinite(max_minutes) or max_minutes <= 0:
                 raise ValueError("max_minutes must be a positive finite number")
+            setup_env = _overlay_env(run_msg.get("machine_env"))
             store = Store(str(run_msg["root"]), str(run_msg["repo"]), str(run_msg["tree"]))
             locks = reserve(
                 store,
                 int(run_msg.get("slots", 1)),
                 str(run_msg.get("unit", "")),
                 float(run_msg.get("stop_wait", 15.0)),
+                env=setup_env,
             )
-            make_room(store, int(run_msg.get("min_free_bytes", 0)), time.time())
             if bool(run_msg.get("fresh", False)):
                 _safe_rmtree(store.tree_dir, within=store.root)
+                _safe_unlink(store.meta_path, within=store.root)
+            make_room(store, int(run_msg.get("min_free_bytes", 0)), time.time(), env=setup_env)
             part_paths = [str(p) for p in run_msg.get("part_paths", ())]
             for part_path in part_paths:
-                bares[part_path] = store.bare(part_path)
+                bares[part_path] = store.bare(part_path, env=setup_env)
         except (NotStarted, ValueError, KeyError, TypeError, OSError) as exc:
             _refuse(str(exc) or "failed to prepare worktree")
             return
@@ -1610,11 +1719,16 @@ def _run_mode() -> None:
         reports_patterns = [str(item) for item in (go_msg.get("reports") or ())]
         since_ns = 0
         try:
+            raw_mach = go_msg.get("machine_env")
+            if isinstance(raw_mach, dict):
+                for key, val in raw_mach.items():
+                    setup_env[str(key)] = str(val)
             lay_out(
                 store,
                 go_msg.get("parts") or (),
                 go_msg.get("absent") or (),
                 go_msg.get("keep") or (),
+                env=setup_env,
             )
             laid_out = True
 
@@ -1627,10 +1741,11 @@ def _run_mode() -> None:
             if isinstance(raw_fwd, dict):
                 for key, val in raw_fwd.items():
                     build_env[str(key)] = str(val)
-            raw_mach = go_msg.get("machine_env")
             if isinstance(raw_mach, dict):
                 for key, val in raw_mach.items():
                     build_env[str(key)] = str(val)
+            if build_env.get("JAVA_HOME", "").startswith("~"):
+                build_env["JAVA_HOME"] = os.path.expanduser(build_env["JAVA_HOME"])
             build_env["RUSTUP_AUTO_INSTALL"] = "0"
 
             cwd_rel = str(go_msg.get("cwd_rel", ""))
@@ -1792,7 +1907,7 @@ def _run_mode() -> None:
             except OSError:
                 pass
         if bares and store is not None:
-            _gc_auto_bares(set(bares.values()), store.root)
+            _gc_auto_bares(set(bares.values()), store.root, env=setup_env)
     finally:
         _stop_watching()
         watchdog_thread.join(timeout=0.2)

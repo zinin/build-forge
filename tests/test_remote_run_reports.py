@@ -5,6 +5,7 @@ import io
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import tarfile
@@ -874,6 +875,43 @@ class ReportsTests(unittest.TestCase):
             self.assertNotIn("reports copied into this worktree", said)
             self.assertFalse(any("reports kept aside" in msg for msg in said))
             self.assertIn("built files here are the old ones", said)
+
+    def test_swap_cancellation_base_exception_restores_backup_target(self) -> None:
+        wt = worktree.find(self.box.repo)
+        assert wt is not None
+        self.box.write("build/reports/old.html", "keep-old")
+        lock = FileLock(str(self.box.here / "trees" / "swap-cancel.lock"))
+        aside = self.box.here / "aside" / "swap-cancel-run"
+        raw = _make_tar([
+            ("build/reports", "dir", b""),
+            ("build/reports/new.html", "file", b"new-safe"),
+        ])
+
+        real_rename = os.rename
+        rename_calls = 0
+
+        def _cancel_second_rename(src: object, dst: object) -> None:
+            nonlocal rename_calls
+            rename_calls += 1
+            if rename_calls == 2:
+                raise session.Cancelled(signal.SIGTERM)
+            real_rename(src, dst)
+
+        with mock.patch("remote_run.reports.os.rename", side_effect=_cancel_second_rename):
+            with self.assertRaises(session.Cancelled):
+                reports.receive(
+                    io.BytesIO(raw),
+                    ["build/reports"],
+                    wt,
+                    lock,
+                    aside,
+                )
+
+        self.assertEqual((self.box.repo / "build/reports/old.html").read_text(), "keep-old")
+        leftovers = [
+            p.name for p in (self.box.repo / "build").iterdir() if ".remote-run-" in p.name
+        ]
+        self.assertEqual(leftovers, [])
 
     def test_helper_keeps_python_39_syntax_and_no_remote_run_imports(self) -> None:
         source = (REPO_ROOT / "remote_run" / "helper.py").read_text(encoding="utf-8")

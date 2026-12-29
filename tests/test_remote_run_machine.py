@@ -638,6 +638,54 @@ class MachineTests(unittest.TestCase):
         self.assertIn("no answer", result.error or "")
         self.assertEqual(overlaps, [])
 
+    def test_probe_all_terminates_ssh_on_keyboard_interrupt(self) -> None:
+        silent = Machine(name="silent", ssh="silent.example", root=str(self.box.there / "cache"))
+        spawned: list[subprocess.Popen[bytes]] = []
+        spawned_event = threading.Event()
+        real_open_helper = open_helper
+
+        def _tracking_open_helper(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+            orig_on_spawn = kwargs.get("on_spawn")
+
+            def _wrapped_on_spawn(proc: subprocess.Popen[bytes]) -> None:
+                if callable(orig_on_spawn):
+                    orig_on_spawn(proc)
+                spawned.append(proc)
+                spawned_event.set()
+
+            kwargs["on_spawn"] = _wrapped_on_spawn
+            return real_open_helper(*args, **kwargs)
+
+        real_join = threading.Thread.join
+        interrupted = False
+
+        def _interrupt_join(self_thread: threading.Thread, timeout: float | None = None) -> None:
+            nonlocal interrupted
+            if not interrupted and threading.current_thread() is threading.main_thread():
+                spawned_event.wait(timeout=5.0)
+                interrupted = True
+                raise KeyboardInterrupt()
+            real_join(self_thread, timeout=timeout)
+
+        try:
+            with (
+                mock.patch("remote_run.machine.open_helper", side_effect=_tracking_open_helper),
+                mock.patch.object(threading.Thread, "join", _interrupt_join),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    probe_all([silent], timeout=10.0)
+
+            self.assertEqual(len(spawned), 1)
+            self.assertIsNotNone(
+                spawned[0].poll(),
+                "spawned ssh process must be terminated when KeyboardInterrupt interrupts probe_all()",
+            )
+        finally:
+            for proc in spawned:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

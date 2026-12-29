@@ -458,7 +458,7 @@ def receive(
                     moved_existing = True
                 try:
                     os.rename(stage_dir, target)
-                except OSError:
+                except BaseException:
                     if moved_existing:
                         try:
                             os.rename(backup, target)

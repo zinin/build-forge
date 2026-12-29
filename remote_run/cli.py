@@ -288,6 +288,13 @@ def main(argv: Sequence[str] | None = None, *, timing: Timing = Timing()) -> int
             return 1
         return hook.run(sys.stdin, sys.stderr)
 
+    try:
+        return _run_main(args, timing=timing)
+    except KeyboardInterrupt:
+        return _finish(130)
+
+
+def _run_main(args: list[str], *, timing: Timing) -> int:
     if "--" not in args:
         _say(
             "usage: remote-run [--here | --on NAME] [--fresh] [--explain]"

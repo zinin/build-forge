@@ -433,6 +433,7 @@ def run_on(
             "silence": timing.silence,
             "max_minutes": machine.max_minutes,
             "part_paths": [part.path for part in job.snapshot.parts],
+            "machine_env": dict(machine.env),
         }
         try:
             channel.send_json(run_msg)
