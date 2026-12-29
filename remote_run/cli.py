@@ -1,17 +1,29 @@
 from __future__ import annotations
 
 import os
+import signal
 import sys
 import tempfile
 import threading
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 from remote_run import commands, config, here, machine, session, snapshot, worktree
 from remote_run.helper import FileLock, is_locked
 from remote_run.timing import Timing
 
 _SAY_LOCK = threading.Lock()
+_WAIT_SIGNALS = tuple(
+    sig
+    for name in ("SIGINT", "SIGTERM", "SIGHUP")
+    if (sig := getattr(signal, name, None)) is not None
+)
+
+
+class _WaitCancelled(Exception):
+    def __init__(self, signum: int) -> None:
+        self.signum = signum
+        super().__init__(f"cancelled by signal {signum}")
 
 
 def _say(message: str) -> None:
@@ -89,6 +101,41 @@ def _status(args: Sequence[str], *, timing: Timing) -> int:
     return 0
 
 
+def _acquire_shared_tree_lock(lock: FileLock) -> int | None:
+    cancelled: list[int | None] = [None]
+    previous_handlers: dict[int, Any] = {}
+    is_main = threading.current_thread() is threading.main_thread()
+
+    def _handle(signum: int, _frame: Any) -> None:
+        already = cancelled[0] is not None
+        cancelled[0] = signum
+        if not already:
+            raise _WaitCancelled(signum)
+
+    try:
+        if is_main:
+            for sig in _WAIT_SIGNALS:
+                previous_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _handle)
+
+        while True:
+            if cancelled[0] is not None:
+                return cancelled[0]
+            try:
+                if lock.acquire(shared=True, wait=0.1):
+                    break
+            except OSError:
+                break
+    except _WaitCancelled as exc:
+        return exc.signum
+    finally:
+        if is_main:
+            for sig, handler in previous_handlers.items():
+                signal.signal(sig, handler)
+
+    return cancelled[0]
+
+
 def _run_here(
     command: commands.Command,
     cwd: Path,
@@ -97,20 +144,23 @@ def _run_here(
     timing: Timing,
 ) -> int:
     tree_lock: FileLock | None = None
-    tree_held = False
     if wt is not None:
         _, tree_slug = worktree.names(wt)
         state = config.state_dir()
         try:
             os.makedirs(state, mode=0o700, exist_ok=True)
             tree_lock = FileLock(str(state / "trees" / f"{tree_slug}.lock"))
-            tree_held = tree_lock.acquire(shared=True, wait=0)
         except OSError:
-            tree_held = False
+            tree_lock = None
+
     try:
+        if tree_lock is not None:
+            signum = _acquire_shared_tree_lock(tree_lock)
+            if signum is not None:
+                return 128 + signum
         return here.run(command.argv, cwd, timing=timing, say=_say)
     finally:
-        if tree_held and tree_lock is not None:
+        if tree_lock is not None:
             tree_lock.release()
 
 

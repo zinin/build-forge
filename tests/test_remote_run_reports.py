@@ -12,8 +12,9 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from remote_run import helper, reports, worktree
+from remote_run import commands, config, helper, machine, reports, session, snapshot, worktree
 from remote_run.helper import FileLock
 from tests.remote_fakes import FAST, REPO_ROOT, Sandbox
 
@@ -207,15 +208,30 @@ def _make_tar(
 
 
 class ReportsTests(unittest.TestCase):
+    def _isolate_env(self, box: Sandbox) -> None:
+        patcher = mock.patch.dict(
+            os.environ,
+            {
+                "HOME": str(box.here),
+                "XDG_CONFIG_HOME": str(box.here / ".config"),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+            },
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def setUp(self) -> None:
         self.box = Sandbox()
         self.addCleanup(self.box.close)
+        self._isolate_env(self.box)
         self.box.config()
         self.old: dict[str, bytes] = {}
 
     def _fresh_box(self) -> Sandbox:
         box = Sandbox()
         self.addCleanup(box.close)
+        self._isolate_env(box)
         box.config()
         self.box = box
         return box
@@ -713,6 +729,151 @@ class ReportsTests(unittest.TestCase):
             with self.subTest(bad_dirs=bad_dirs):
                 with self.assertRaises(reports.ReportError):
                     reports.receive(io.BytesIO(raw), bad_dirs, wt, lock, aside)
+
+    def test_local_run_waits_for_exclusive_tree_lock_and_cancels_cleanly(self) -> None:
+        wt = worktree.find(self.box.repo)
+        assert wt is not None
+        _, tree_slug = worktree.names(wt)
+        tree_lock_path = (
+            self.box.here / ".local" / "state" / "build-forge" / "trees" / f"{tree_slug}.lock"
+        )
+
+        ex_lock = FileLock(str(tree_lock_path))
+        sh_lock = FileLock(str(tree_lock_path))
+        self.addCleanup(ex_lock.release)
+        self.addCleanup(sh_lock.release)
+
+        # Hold exclusive lock (simulating in-flight report replacement)
+        self.assertTrue(ex_lock.acquire(shared=False, wait=0))
+        self.box.write("slow", "60")
+        proc = self.box.start("--here", "--", "./gradlew", "build")
+        self.addCleanup(
+            lambda: (proc.terminate(), proc.wait(timeout=5)) if proc.poll() is None else None
+        )
+        time.sleep(0.3)
+        self.assertFalse(self.box.started(), "local run must wait while exclusive tree lock is held")
+
+        # Release exclusive lock -> local run starts and holds shared lock for its lifetime
+        ex_lock.release()
+        self.box.wait_for(self.box.started)
+        self.assertFalse(ex_lock.acquire(shared=False, wait=0))
+        self.assertTrue(sh_lock.acquire(shared=True, wait=0))
+        sh_lock.release()
+
+        proc.terminate()
+        res = self.box.finish(proc)
+        self.assertEqual((res.returncode, res.stderr.splitlines()[-1]), (143, "remote-run: exit 143"))
+        self.assertTrue(ex_lock.acquire(shared=False, wait=0))
+
+        # Cancelling a local run while it waits on the exclusive tree lock exits cleanly with 143
+        calls_before = len(self.box.calls())
+        proc2 = self.box.start("--here", "--", "./gradlew", "build")
+        self.addCleanup(
+            lambda: (proc2.terminate(), proc2.wait(timeout=5)) if proc2.poll() is None else None
+        )
+        time.sleep(0.2)
+        proc2.terminate()
+        res2 = self.box.finish(proc2, sec=5)
+        self.assertEqual((res2.returncode, res2.stderr.splitlines()[-1]), (143, "remote-run: exit 143"))
+        self.assertEqual(len(self.box.calls()), calls_before)
+        ex_lock.release()
+
+    def test_swap_failure_rolls_back_aside_and_empty_archive_does_not_claim_copied(self) -> None:
+        # Part 1: swap os.rename failure restores target and removes newly created aside files
+        wt = worktree.find(self.box.repo)
+        assert wt is not None
+        self.box.write("build/reports/old.html", "keep-old")
+        lock = FileLock(str(self.box.here / "trees" / "swap-fail.lock"))
+        aside = self.box.here / "aside" / "swap-fail-run"
+        mixed_raw = _make_tar([
+            ("build/reports", "dir", b""),
+            ("build/reports/new.html", "file", b"new-safe"),
+            ("extra/reports", "dir", b""),
+            ("extra/reports/b.html", "file", b"unsafe-b"),
+        ])
+
+        real_rename = os.rename
+        rename_calls = 0
+
+        def _fail_second_rename(src: object, dst: object) -> None:
+            nonlocal rename_calls
+            rename_calls += 1
+            if rename_calls == 2:
+                raise OSError("simulated rename failure")
+            real_rename(src, dst)
+
+        with mock.patch("remote_run.reports.os.rename", side_effect=_fail_second_rename):
+            with self.assertRaises(reports.ReportError):
+                reports.receive(
+                    io.BytesIO(mixed_raw),
+                    ["build/reports", "extra/reports"],
+                    wt,
+                    lock,
+                    aside,
+                )
+
+        self.assertEqual((self.box.repo / "build/reports/old.html").read_text(), "keep-old")
+        leftovers = [
+            p.name for p in (self.box.repo / "build").iterdir() if ".remote-run-" in p.name
+        ]
+        self.assertEqual(leftovers, [])
+        self.assertFalse(aside.exists())
+
+        # Part 2: archive with only disallowed members does not claim "reports copied into this worktree"
+        cfg = config.load()
+        assert cfg is not None
+        repo = cfg.repo_for(wt)
+        assert repo is not None
+        cmd = commands.resolve(["./gradlew", "build"], self.box.repo, wt.root)
+
+        bad_only_raw = _make_tar([
+            ("../evil", "file", b"nope"),
+            ("build/other/x", "file", b"nope"),
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = snapshot.take(wt, Path(tmp))
+            job = session.Job(wt, repo, cmd, self.box.repo, snap, Path(tmp), False)
+
+            out_buf = io.BytesIO()
+            writer = helper.Channel(io.BytesIO(), out_buf)
+            writer.send_json({"type": "ready", "tree_dir": "/remote/tree", "bares": {"": "/r/root.git"}})
+            writer.send_json({"type": "started"})
+            writer.send_json({"type": "exit", "code": 0})
+            writer.send_json({"type": "reports", "dirs": ["build/reports"]})
+            writer.send(b"T", bad_only_raw)
+            writer.send_json({"type": "end"})
+            out_buf.seek(0)
+
+            class _FakeProc:
+                def __init__(self) -> None:
+                    self.stdin = io.BytesIO()
+                    self.stdout = out_buf
+                    self.stderr = io.BytesIO()
+                    self.returncode: int | None = 0
+
+                def poll(self) -> int | None:
+                    return self.returncode
+
+                def terminate(self) -> None:
+                    pass
+
+                def kill(self) -> None:
+                    pass
+
+                def wait(self, timeout: float | None = None) -> int:
+                    return 0
+
+            said: list[str] = []
+            with (
+                mock.patch.object(machine, "open_helper", return_value=_FakeProc()),
+                mock.patch.object(snapshot, "push"),
+            ):
+                outcome = session.run_on(cfg.machines[0], job, FAST, said.append)
+
+            self.assertEqual((outcome.state, outcome.code), ("finished", 0))
+            self.assertNotIn("reports copied into this worktree", said)
+            self.assertFalse(any("reports kept aside" in msg for msg in said))
+            self.assertIn("built files here are the old ones", said)
 
     def test_helper_keeps_python_39_syntax_and_no_remote_run_imports(self) -> None:
         source = (REPO_ROOT / "remote_run" / "helper.py").read_text(encoding="utf-8")

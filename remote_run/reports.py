@@ -256,6 +256,8 @@ def receive(
     worktree: Worktree,
     lock: FileLock,
     aside: Path,
+    *,
+    copied_out: list[str] | None = None,
 ) -> list[str]:
     _cleanup_old_aside(aside, time.time())
 
@@ -424,14 +426,21 @@ def receive(
         swapped: set[str] = set()
         def _cleanup_unswapped() -> None:
             for rel, (stage_dir, within) in list(created_stages.items()):
-                if rel in safe_targets and rel not in swapped and os.path.lexists(stage_dir):
+                if rel not in swapped and os.path.lexists(stage_dir):
                     try:
                         _rmtree_force(stage_dir, within=within)
                     except (OSError, ReportError):
                         pass
+            created_stages.clear()
             for pdir in reversed(created_parents):
                 try:
                     os.rmdir(pdir)
+                except OSError:
+                    pass
+            created_parents.clear()
+            if created_aside_root:
+                try:
+                    os.rmdir(aside)
                 except OSError:
                     pass
 
@@ -470,6 +479,8 @@ def receive(
             _cleanup_unswapped()
             raise
 
+        if copied_out is not None:
+            copied_out.extend(rel for rel, _comps in validated if rel in swapped)
         return [rel for rel, _comps in validated if rel in unsafe_targets and rel in populated]
     finally:
         if lock_held:

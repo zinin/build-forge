@@ -791,6 +791,7 @@ def run_on(
                     pass
                 tree_lock = FileLock(str(state / "trees" / f"{tree_slug}.lock"))
                 aside = state / "reports" / f"{tree_slug}-{os.urandom(4).hex()}"
+                copied: list[str] = []
                 try:
                     left_aside = reports.receive(
                         tar_stream,
@@ -798,6 +799,7 @@ def run_on(
                         job.worktree,
                         tree_lock,
                         aside,
+                        copied_out=copied,
                     )
                 except reports.ReportError as exc:
                     say(f"reports were not delivered: {exc}")
@@ -813,9 +815,6 @@ def run_on(
                         run_sec=run_sec,
                     )
                 reports_handled = True
-                aside_set = set(left_aside)
-                unique_dirs = list(dict.fromkeys(d.rstrip("/") for d in raw_dirs))
-                copied = [d for d in unique_dirs if d not in aside_set]
                 if copied:
                     say("reports copied into this worktree")
                 if left_aside:
