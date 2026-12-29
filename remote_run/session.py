@@ -607,7 +607,13 @@ def run_on(
         go_msg = {
             "type": "go",
             "parts": [
-                {"path": part.path, "commit": part.commit, "head": part.head}
+                {
+                    "path": part.path,
+                    "commit": part.commit,
+                    "head": part.head,
+                    "staged_added": list(part.staged_added),
+                    "staged_removed": list(part.staged_removed),
+                }
                 for part in job.snapshot.parts
             ],
             "absent": list(job.snapshot.absent),

@@ -790,6 +790,32 @@ class SnapshotTests(unittest.TestCase):
         for env_map in layout_envs:
             self.assertEqual(env_map.get("GIT_ATTR_NOSYSTEM"), "1")
 
+    def test_staged_added_removed_exclude_gitlinks_and_reject_non_utf8(self) -> None:
+        self._setup_submodules()
+        self.box.write("keep.txt", "k")
+        self.box.write(".gitignore", "build/\n*.local\n")
+        self.box.write("ignored-cached.local", "x")
+        self.box.git("add", "-f", "keep.txt", ".gitignore", "ignored-cached.local")
+        self.box.git("commit", "-qm", "base staged test")
+
+        self.box.write("brand-staged.txt", "s")
+        self.box.git("add", "brand-staged.txt")
+        self.box.git("rm", "--cached", "-q", "keep.txt")
+        self.box.git("rm", "--cached", "-q", "ignored-cached.local")
+
+        snap = self.take()
+        root_part = snap.parts[0]
+        self.assertEqual(root_part.staged_added, ("brand-staged.txt",))
+        self.assertEqual(root_part.staged_removed, ("keep.txt",))
+
+        # Non-UTF-8 staged path raises Unsupported
+        bad_name = os.fsdecode(b"bad-\xff-name.txt")
+        bad_path = self.box.repo / bad_name
+        bad_path.write_text("bad", encoding="utf-8")
+        self.box.git("add", bad_name)
+        with self.assertRaisesRegex(Unsupported, "non-UTF-8 staged path"):
+            self.take()
+
 
 if __name__ == "__main__":
     unittest.main()

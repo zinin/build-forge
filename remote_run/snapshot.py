@@ -34,6 +34,8 @@ class Part:
     commit: str
     head: str
     source: Path
+    staged_added: tuple[str, ...] = ()
+    staged_removed: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -59,6 +61,7 @@ class _PreparedPart:
     worktree: Worktree
     head: str
     head_tree: str
+    head_files: set[bytes]
     real_gitlinks: dict[bytes, str]
     real_files: list[bytes]
     children: list[tuple[str, _PreparedPart]]
@@ -84,6 +87,18 @@ def _alt_object_dir(objects_dir: Path) -> str:
 
 def _join_rel(prefix: str, rel: str) -> str:
     return f"{prefix}/{rel}" if prefix else rel
+
+
+def _parse_tree_files(raw: bytes) -> set[bytes]:
+    files: set[bytes] = set()
+    for entry in raw.split(b"\x00"):
+        if not entry:
+            continue
+        meta, path_b = entry.split(b"\t", 1)
+        mode_b = meta.split(b" ", 1)[0]
+        if mode_b != b"160000":
+            files.add(path_b)
+    return files
 
 
 def _parse_index_entries(raw: bytes) -> tuple[dict[bytes, str], list[bytes]]:
@@ -149,6 +164,11 @@ def _prepare_part(
         part_worktree.root,
     )
     real_gitlinks, real_files = _parse_index_entries(real_index_raw)
+    head_tree_raw = git(
+        ["--no-optional-locks", "ls-tree", "-r", "-z", "HEAD"],
+        part_worktree.root,
+    )
+    head_files = _parse_tree_files(head_tree_raw)
 
     others_raw = git(
         [
@@ -293,6 +313,7 @@ def _prepare_part(
         worktree=part_worktree,
         head=head,
         head_tree=head_tree,
+        head_files=head_files,
         real_gitlinks=real_gitlinks,
         real_files=real_files,
         children=children,
@@ -349,7 +370,8 @@ def _build_part(prepared: _PreparedPart, store: Path) -> list[Part]:
         prepared.worktree.root,
         env=part_env,
     )
-    temp_gitlinks, _ = _parse_index_entries(temp_index_raw)
+    temp_gitlinks, temp_files = _parse_index_entries(temp_index_raw)
+    temp_file_set = set(temp_files)
     for rel_b in sorted(temp_gitlinks):
         if rel_b not in prepared.real_gitlinks:
             display = _join_rel(prepared.path, os.fsdecode(rel_b))
@@ -363,6 +385,29 @@ def _build_part(prepared: _PreparedPart, store: Path) -> list[Part]:
             continue
         if not stat.S_ISDIR(st.st_mode):
             existing_real_files.append(rel_b)
+
+    where = prepared.path or str(prepared.worktree.root)
+    real_file_set = set(prepared.real_files)
+    staged_added_list: list[str] = []
+    for rel_b in existing_real_files:
+        if rel_b not in prepared.head_files and rel_b not in prepared.real_gitlinks:
+            try:
+                staged_added_list.append(rel_b.decode("utf-8"))
+            except UnicodeDecodeError as exc:
+                raise Unsupported(f"non-UTF-8 staged path in {where}") from exc
+    staged_removed_list: list[str] = []
+    for rel_b in prepared.head_files:
+        if (
+            rel_b not in real_file_set
+            and rel_b not in prepared.real_gitlinks
+            and rel_b in temp_file_set
+        ):
+            try:
+                staged_removed_list.append(rel_b.decode("utf-8"))
+            except UnicodeDecodeError as exc:
+                raise Unsupported(f"non-UTF-8 staged path in {where}") from exc
+    staged_added = tuple(sorted(staged_added_list))
+    staged_removed = tuple(sorted(staged_removed_list))
 
     if existing_real_files:
         git(
@@ -412,6 +457,8 @@ def _build_part(prepared: _PreparedPart, store: Path) -> list[Part]:
         commit=commit_oid,
         head=prepared.head,
         source=prepared.worktree.root,
+        staged_added=staged_added,
+        staged_removed=staged_removed,
     )
     return [part, *descendant_parts]
 

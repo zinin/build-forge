@@ -658,13 +658,19 @@ def _git_proc(
     *,
     cwd: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
+    input: Optional[bytes] = None,
 ) -> subprocess.CompletedProcess:
     base_env: Mapping[str, str] = os.environ if env is None else env
     strip = _local_git_env_vars(base_env)
     clean_env = {str(k): str(v) for k, v in base_env.items() if str(k) not in strip}
     clean_env["GIT_ATTR_NOSYSTEM"] = "1"
+    if input is None:
+        return subprocess.run(
+            ["git", *args], cwd=cwd, env=clean_env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+        )
     return subprocess.run(
-        ["git", *args], cwd=cwd, env=clean_env, stdin=subprocess.DEVNULL,
+        ["git", *args], cwd=cwd, env=clean_env, input=input,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
     )
 
@@ -675,9 +681,10 @@ def _run_git(
     cwd: Optional[str] = None,
     label: str = "git",
     env: Optional[Mapping[str, str]] = None,
+    input: Optional[bytes] = None,
 ) -> bytes:
     try:
-        proc = _git_proc(args, cwd=cwd, env=env)
+        proc = _git_proc(args, cwd=cwd, env=env, input=input)
     except OSError as exc:
         raise _LayoutError(f"git {label} failed: {exc}") from exc
     if proc.returncode != 0:
@@ -1132,7 +1139,7 @@ def _git_base_args(part_dir: str, git_dir: str, empty_tree: str) -> List[str]:
 
 def _lay_out_once(
     store: Store,
-    validated_parts: Sequence[Tuple[str, Tuple[str, ...], str, str]],
+    validated_parts: Sequence[Tuple[str, Tuple[str, ...], str, str, Tuple[str, ...], Tuple[str, ...]]],
     validated_absent: Sequence[Tuple[str, ...]],
     clean_excludes: Sequence[str],
     *,
@@ -1143,9 +1150,9 @@ def _lay_out_once(
     os.makedirs(store.trees_dir, mode=0o700, exist_ok=True)
     if os.path.islink(store.tree_dir):
         raise _LayoutError("worktree directory is a symlink")
-    laid_out: List[Tuple[str, str, str, str, str, str]] = []
+    laid_out: List[Tuple[str, str, str, str, str, str, Tuple[str, ...], Tuple[str, ...]]] = []
 
-    for part_rel, comps, commit, head in validated_parts:
+    for part_rel, comps, commit, head, staged_added, staged_removed in validated_parts:
         part_dir = _resolve_layout_dir(store, comps, allow_leaf_symlink=False)
         git_dir = os.path.join(part_dir, ".git")
         bare_path = store.bare(part_rel, env=env)
@@ -1178,14 +1185,14 @@ def _lay_out_once(
         for exc_pat in clean_excludes:
             clean_args.extend(["-e", exc_pat])
         _run_git(clean_args, cwd=part_dir, label="clean", env=env)
-        laid_out.append((part_rel, part_dir, git_dir, commit, head, empty_tree))
+        laid_out.append((part_rel, part_dir, git_dir, commit, head, empty_tree, staged_added, staged_removed))
 
     for comps in validated_absent:
         target = _resolve_layout_dir(store, comps, allow_leaf_symlink=True)
         _safe_rmtree(target, within=store.tree_dir)
         os.makedirs(target, exist_ok=True)
 
-    for part_rel, part_dir, git_dir, commit, _head, empty_tree in laid_out:
+    for part_rel, part_dir, git_dir, commit, _head, empty_tree, _added, _removed in laid_out:
         g = _git_base_args(part_dir, git_dir, empty_tree)
         label = part_rel or "root"
         actual_head = _run_git([*g, "rev-parse", "--verify", "HEAD"], cwd=part_dir, label="rev-parse", env=env).decode("ascii").strip()
@@ -1198,8 +1205,27 @@ def _lay_out_once(
         if status.strip():
             raise _LayoutError(f"worktree not clean after layout in {label}: {status.strip()[:200]}")
 
-    for _part_rel, part_dir, git_dir, _commit, head, empty_tree in laid_out:
-        _run_git([*_git_base_args(part_dir, git_dir, empty_tree), "reset", "-q", "--mixed", head], cwd=part_dir, label="reset", env=env)
+    for _part_rel, part_dir, git_dir, _commit, head, empty_tree, staged_added, staged_removed in laid_out:
+        g = _git_base_args(part_dir, git_dir, empty_tree)
+        _run_git([*g, "reset", "-q", "--mixed", head], cwd=part_dir, label="reset", env=env)
+        if staged_added:
+            add_payload = b"\x00".join(p.encode("utf-8") for p in staged_added) + b"\x00"
+            _run_git(
+                [*g, "update-index", "--add", "-z", "--stdin"],
+                cwd=part_dir,
+                label="update-index",
+                env=env,
+                input=add_payload,
+            )
+        if staged_removed:
+            rm_payload = b"\x00".join(p.encode("utf-8") for p in staged_removed) + b"\x00"
+            _run_git(
+                [*g, "update-index", "--force-remove", "-z", "--stdin"],
+                cwd=part_dir,
+                label="update-index",
+                env=env,
+                input=rm_payload,
+            )
 
 
 def lay_out(
@@ -1213,7 +1239,7 @@ def lay_out(
     if not parts:
         raise NotStarted("no snapshot parts to lay out")
 
-    validated_parts: List[Tuple[str, Tuple[str, ...], str, str]] = []
+    validated_parts: List[Tuple[str, Tuple[str, ...], str, str, Tuple[str, ...], Tuple[str, ...]]] = []
     for raw in parts:
         if not isinstance(raw, dict):
             raise NotStarted("invalid snapshot part entry")
@@ -1223,7 +1249,23 @@ def lay_out(
         if not isinstance(commit, str) or not commit or not isinstance(head, str) or not head:
             raise NotStarted(f"missing commit or head for part {part_rel!r}")
         comps = _validate_relpath(part_rel, allow_empty=True)
-        validated_parts.append((part_rel, comps, commit, head))
+        raw_added = raw.get("staged_added") or ()
+        raw_removed = raw.get("staged_removed") or ()
+        if isinstance(raw_added, (str, bytes)) or not isinstance(raw_added, (list, tuple)):
+            raise NotStarted(f"invalid staged_added for part {part_rel!r}")
+        if isinstance(raw_removed, (str, bytes)) or not isinstance(raw_removed, (list, tuple)):
+            raise NotStarted(f"invalid staged_removed for part {part_rel!r}")
+        staged_added_list: List[str] = []
+        for item in raw_added:
+            _validate_relpath(item, allow_empty=False)
+            staged_added_list.append(item)
+        staged_removed_list: List[str] = []
+        for item in raw_removed:
+            _validate_relpath(item, allow_empty=False)
+            staged_removed_list.append(item)
+        validated_parts.append(
+            (part_rel, comps, commit, head, tuple(staged_added_list), tuple(staged_removed_list))
+        )
 
     validated_parts.sort(key=lambda p: (0 if p[0] == "" else p[0].count("/") + 1, p[0]))
     validated_absent = [_validate_relpath(rel, allow_empty=False) for rel in absent]

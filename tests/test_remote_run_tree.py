@@ -128,11 +128,19 @@ class TreeTests(unittest.TestCase):
         self.tree = Path(st.tree_dir)
 
         snap = snapshot.take(wt, self.snap_store)
-        part_dicts: list[dict[str, str]] = []
+        part_dicts: list[dict[str, object]] = []
         for part in snap.parts:
             bare_path = st.bare(part.path)
             snapshot.push(part, self.snap_store, bare_path, tree_slug, timeout=20)
-            part_dicts.append({"path": part.path, "commit": part.commit, "head": part.head})
+            part_dicts.append(
+                {
+                    "path": part.path,
+                    "commit": part.commit,
+                    "head": part.head,
+                    "staged_added": list(part.staged_added),
+                    "staged_removed": list(part.staged_removed),
+                }
+            )
         return lay_out(st, part_dicts, snap.absent, self.keep if keep is None else keep)
 
     def files(
@@ -982,6 +990,71 @@ class TreeTests(unittest.TestCase):
                     s.close()
         self.assertEqual(rc, 1)
         self.assertIn("RuntimeError: kaboom-in-helper", err)
+
+    def test_staged_added_and_removed_files_preserved_across_transfers(self) -> None:
+        # Prepare a tracked file to later remove via git rm --cached
+        self.box.write("keep-on-disk.txt", "original\n")
+        self.box.git("add", "keep-on-disk.txt")
+        self.box.git("commit", "-qm", "add keep-on-disk")
+        self.box.git("tag", "-f", "v1")
+
+        # 1. Untracked new file stays untracked (Plan Deviation #2 preserved)
+        self.box.write("untracked_only.txt", "u\n")
+        self.assertIsNone(self.transfer())
+        self.assertEqual(self.box.git("describe", "--tags", "--dirty", cwd=self.tree).strip(), "v1")
+        remote_ls = self.box.git("ls-files", cwd=self.tree).splitlines()
+        self.assertNotIn("untracked_only.txt", remote_ls)
+        self.assertTrue((self.tree / "untracked_only.txt").is_file())
+
+        # 2. Newly staged file produces -dirty and appears in git ls-files on remote
+        self.box.write("staged_new.txt", "s\n")
+        self.box.git("add", "staged_new.txt")
+        self.assertIsNone(self.transfer())
+        self.assertEqual(self.box.git("describe", "--tags", "--dirty", cwd=self.tree).strip(), "v1-dirty")
+        remote_ls_2 = self.box.git("ls-files", cwd=self.tree).splitlines()
+        self.assertIn("staged_new.txt", remote_ls_2)
+        self.assertNotIn("untracked_only.txt", remote_ls_2)
+        self.assertEqual(
+            self.box.git("status", "--porcelain", cwd=self.tree),
+            self.box.git("status", "--porcelain"),
+        )
+
+        # 3. Non-ignored file removed with git rm --cached while kept on disk
+        self.box.git("reset", "-q", "HEAD", "staged_new.txt")
+        (self.box.repo / "staged_new.txt").unlink()
+        (self.box.repo / "untracked_only.txt").unlink()
+        self.box.git("rm", "--cached", "-q", "keep-on-disk.txt")
+        self.assertIsNone(self.transfer())
+        self.assertTrue((self.tree / "keep-on-disk.txt").is_file())
+        self.assertEqual((self.tree / "keep-on-disk.txt").read_text(encoding="utf-8"), "original\n")
+        remote_ls_3 = self.box.git("ls-files", cwd=self.tree).splitlines()
+        self.assertNotIn("keep-on-disk.txt", remote_ls_3)
+        self.assertNotIn("staged_new.txt", remote_ls_3)
+        self.assertEqual(self.box.git("describe", "--tags", "--dirty", cwd=self.tree).strip(), "v1-dirty")
+        self.assertEqual(
+            self.box.git("status", "--porcelain", cwd=self.tree),
+            self.box.git("status", "--porcelain"),
+        )
+
+        # 4. Subsequent clean transfer resets remote tree cleanly without stale staged entries
+        self.box.git("add", "keep-on-disk.txt")
+        self.assertIsNone(self.transfer())
+        self.assertEqual(self.box.git("describe", "--tags", "--dirty", cwd=self.tree).strip(), "v1")
+        self.assertEqual(self.box.git("status", "--porcelain", cwd=self.tree), "")
+        self.assertIn("keep-on-disk.txt", self.box.git("ls-files", cwd=self.tree).splitlines())
+
+        # 5. Unsafe paths in staged_added / staged_removed are rejected by lay_out
+        st = self._current_store
+        head = self.box.git("rev-parse", "HEAD").strip()
+        for field_name in ("staged_added", "staged_removed"):
+            with self.subTest(field_name=field_name):
+                with self.assertRaises(NotStarted):
+                    lay_out(
+                        st,
+                        [{"path": "", "commit": head, "head": head, field_name: ["../escape"]}],
+                        [],
+                        self.keep,
+                    )
 
 
 if __name__ == "__main__":
