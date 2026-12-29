@@ -79,8 +79,8 @@ _TIME_LONG_VALUE_PREFIXES = ("--format=", "--output=")
 _TIME_SHORT_VALUE_PREFIXES = ("-f", "-o")
 
 _HINT = (
-    "This heavy build should go through remote-run, which picks the machine with room for it, often this one.\n"
     'Insert "remote-run -- " right before the build command and repeat everything else unchanged.\n'
+    "This heavy build should go through remote-run, which picks the machine with room for it, often this one.\n"
     "For example: cd app && export JAVA_HOME=/jdk && remote-run -- ./gradlew build --console=plain\n"
 )
 _HINT_AGY = _HINT + (

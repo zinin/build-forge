@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "[ -f \"$HOME/.config/build-forge/remote.toml\" ] || { echo '{\"decision\": \"allow\"}'; exit 0; }; exec ./bin/remote-run hook --agy",
+            "command": "case \"$PWD\" in */.agents/plugins/*) command -v remote-run >/dev/null 2>&1 || { echo '{\"decision\": \"allow\"}'; exit 0; } ;; esac; [ -f \"$HOME/.config/build-forge/remote.toml\" ] || { echo '{\"decision\": \"allow\"}'; exit 0; }; exec ./bin/remote-run hook --agy",
             "timeout": 10
           }
         ]

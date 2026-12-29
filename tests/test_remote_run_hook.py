@@ -239,6 +239,7 @@ class HookTests(unittest.TestCase):
         command: str,
         *,
         plugin_root: str | None = None,
+        extra_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         hooks_path = REPO_ROOT / "claude-hooks" / "hooks.json"
         data = json.loads(hooks_path.read_text(encoding="utf-8"))
@@ -255,6 +256,8 @@ class HookTests(unittest.TestCase):
             "LANG": "C.UTF-8",
             "CLAUDE_PLUGIN_ROOT": str(REPO_ROOT) if plugin_root is None else plugin_root,
         }
+        if extra_env:
+            env.update(extra_env)
         return subprocess.run(
             ["sh", "-c", hook_cmd],
             cwd=self.box.repo,
@@ -281,9 +284,10 @@ class HookTests(unittest.TestCase):
     def test_hint_says_where_to_put_it(self) -> None:
         result = self.hook("./gradlew build")
         self.assertEqual(result.returncode, 2)
+        first_line = result.stderr.splitlines()[0]
         self.assertIn(
             'Insert "remote-run -- " right before the build command and repeat everything else unchanged',
-            result.stderr,
+            first_line,
         )
         self.assertIn("&& remote-run -- ./gradlew build", result.stderr)
         # A model that is offered --here takes it, and then no run ever leaves
@@ -305,6 +309,12 @@ class HookTests(unittest.TestCase):
         # Without config the shell wrapper exits before invoking remote-run / Python
         r_no_bin = self.registered("./gradlew build", plugin_root="/nonexistent-plugin-root")
         self.assertEqual((r_no_bin.returncode, r_no_bin.stderr), (0, ""))
+
+    def test_claude_hook_skips_in_grok_and_codex(self) -> None:
+        for env_var in ("GROK_PLUGIN_ROOT", "CODEX_THREAD_ID", "CODEX_SANDBOX"):
+            with self.subTest(env_var=env_var):
+                r = self.registered("./gradlew build", extra_env={env_var: "1"})
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
 
     # --- Additional edge cases ---
 
@@ -571,6 +581,54 @@ class AntigravityHookTests(unittest.TestCase):
             self.payload("./gradlew build", cwd=self.box.repo, arg_cwd=str(self.box.here))
         )
         self.assertEqual(got_abs_out, {"decision": "allow"})
+
+    def test_agy_hook_allows_workspace_plugin_without_remote_run_on_path(self) -> None:
+        (group,) = json.loads((REPO_ROOT / "hooks.json").read_text(encoding="utf-8")).values()
+        handler_cmd = group["PreToolUse"][0]["hooks"][0]["command"]
+
+        ws_plugin = self.box.root / "ws" / ".agents" / "plugins" / "build-forge"
+        ws_plugin.mkdir(parents=True)
+        (ws_plugin / "bin").symlink_to(REPO_ROOT / "bin")
+
+        # Create a clean PATH without remote-run (just system dirs where python3/git live)
+        no_remote_run_bin = self.box.root / "clean-path-bin"
+        no_remote_run_bin.mkdir()
+        for tool in ("python3", "git", "sh"):
+            found = os.path.realpath(
+                next(
+                    (
+                        os.path.join(d, tool)
+                        for d in os.environ.get("PATH", "/usr/bin:/bin").split(os.pathsep)
+                        if os.path.isfile(os.path.join(d, tool)) and os.access(os.path.join(d, tool), os.X_OK)
+                    ),
+                    f"/usr/bin/{tool}",
+                )
+            )
+            (no_remote_run_bin / tool).symlink_to(found)
+
+        def _run_hook(cwd: Path, path_env: str) -> str:
+            r = subprocess.run(
+                ["sh", "-c", handler_cmd],
+                cwd=cwd,
+                env={"HOME": str(self.box.here), "PATH": path_env, "LANG": "C.UTF-8"},
+                input=self.payload("./gradlew build"),
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual((r.returncode, r.stderr), (0, ""))
+            return json.loads(r.stdout)["decision"]
+
+        # Inside .agents/plugins/ without remote-run on PATH -> allow
+        self.assertEqual(_run_hook(ws_plugin, str(no_remote_run_bin)), "allow")
+        # Inside .agents/plugins/ with remote-run on PATH -> deny
+        self.assertEqual(
+            _run_hook(ws_plugin, f"{REPO_ROOT / 'bin'}{os.pathsep}{no_remote_run_bin}"),
+            "deny",
+        )
+        # Outside .agents/plugins/ without remote-run on PATH -> deny
+        self.assertEqual(_run_hook(REPO_ROOT, str(no_remote_run_bin)), "deny")
 
 
 if __name__ == "__main__":
