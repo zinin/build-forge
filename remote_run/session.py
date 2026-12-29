@@ -347,6 +347,14 @@ def run_on(
             raise Cancelled(signum)
 
     proc: subprocess.Popen[bytes] | None = None
+    proc_lock = threading.Lock()
+    ready_done = threading.Event()
+    ready_timed_out = [False]
+    ready_thread: threading.Thread | None = None
+    ready_timeout = (
+        max(0.0, timing.probe) + max(0.0, timing.stop_wait) + max(0.0, timing.silence)
+    )
+    ready_timeout_msg = f"helper did not become ready in {ready_timeout:g} s"
     stderr_buf = bytearray()
     stderr_thread: threading.Thread | None = None
 
@@ -357,6 +365,16 @@ def run_on(
     }
     hb_thread: threading.Thread | None = None
     clean_exit = False
+
+    def _is_ready_timed_out() -> bool:
+        with proc_lock:
+            return ready_timed_out[0]
+
+    def _stop_ready_watchdog() -> None:
+        with proc_lock:
+            ready_done.set()
+        if ready_thread is not None:
+            ready_thread.join(timeout=1.0)
 
     def _stop_heartbeat() -> None:
         with hb_cond:
@@ -404,12 +422,44 @@ def run_on(
 
         def _on_spawn(spawned: subprocess.Popen[bytes]) -> None:
             nonlocal proc
-            proc = spawned
+            should_kill = False
+            with proc_lock:
+                proc = spawned
+                should_kill = ready_timed_out[0]
+            if should_kill:
+                _terminate_proc(spawned, grace=0.2)
+
+        def _ready_watchdog() -> None:
+            if ready_done.wait(timeout=ready_timeout):
+                return
+            with proc_lock:
+                if ready_done.is_set():
+                    return
+                ready_timed_out[0] = True
+                target_proc = proc
+            if target_proc is not None:
+                _terminate_proc(target_proc, grace=0.2)
+
+        ready_thread = threading.Thread(target=_ready_watchdog, daemon=True)
+        ready_thread.start()
 
         try:
-            proc = machine_mod.open_helper(machine, "run", service=service, on_spawn=_on_spawn)
+            spawned_proc = machine_mod.open_helper(
+                machine, "run", service=service, on_spawn=_on_spawn
+            )
+            with proc_lock:
+                proc = spawned_proc
         except OSError as exc:
+            _stop_ready_watchdog()
+            if _is_ready_timed_out():
+                _stop_and_terminate()
+                return Outcome(state="not started", reason=ready_timeout_msg)
             return Outcome(state="not started", reason=str(exc))
+
+        if _is_ready_timed_out():
+            _stop_ready_watchdog()
+            _stop_and_terminate()
+            return Outcome(state="not started", reason=ready_timeout_msg)
 
         assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
         stderr_thread = threading.Thread(target=_drain_stderr, args=(proc.stderr,), daemon=True)
@@ -441,7 +491,10 @@ def run_on(
         try:
             channel.send_json(run_msg)
         except (BrokenPipeError, OSError):
+            _stop_ready_watchdog()
             _stop_and_terminate()
+            if _is_ready_timed_out():
+                return Outcome(state="not started", reason=ready_timeout_msg)
             return Outcome(state="not started", reason=_stderr_detail("helper closed connection"))
 
         def _heartbeat_loop() -> None:
@@ -535,7 +588,10 @@ def run_on(
         while True:
             frame = _recv()
             if frame is None:
+                _stop_ready_watchdog()
                 _stop_and_terminate()
+                if _is_ready_timed_out():
+                    return Outcome(state="not started", reason=ready_timeout_msg)
                 return Outcome(
                     state="not started",
                     reason=_stderr_detail("helper closed connection before ready"),
@@ -546,16 +602,22 @@ def run_on(
             try:
                 msg = json.loads(payload.decode("utf-8"))
             except (ValueError, UnicodeDecodeError) as exc:
+                _stop_ready_watchdog()
                 return Outcome(state="not started", reason=f"invalid helper message: {exc}")
             if not isinstance(msg, dict):
                 continue
             mtype = msg.get("type")
             if mtype == "refused":
+                _stop_ready_watchdog()
                 return _finish_refused(
                     str(msg.get("reason") or "refused"),
                     journal_reason=str(msg.get("journal_reason") or ""),
                 )
             if mtype == "ready":
+                _stop_ready_watchdog()
+                if _is_ready_timed_out():
+                    _stop_and_terminate()
+                    return Outcome(state="not started", reason=ready_timeout_msg)
                 ready_msg = msg
                 break
 
@@ -892,6 +954,7 @@ def run_on(
                 return _finish_on_end()
     finally:
         cleaning_up = True
+        _stop_ready_watchdog()
         _stop_heartbeat()
         if hb_thread is not None:
             hb_thread.join(timeout=0.1)

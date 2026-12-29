@@ -1121,6 +1121,86 @@ class SessionTests(unittest.TestCase):
                         if s is not None:
                             s.close()
 
+    def test_pre_ready_timeout_aborts_stalled_open_helper_and_stalled_ready(self) -> None:
+        with self.box.path_env():
+            cfg = config.load()
+            assert cfg is not None
+            wt = worktree.find(self.box.repo)
+            assert wt is not None
+            repo = cfg.repo_for(wt)
+            assert repo is not None
+            cmd = commands.resolve(["./gradlew", "build"], self.box.repo, wt.root)
+            tight = replace(FAST, probe=0.1, stop_wait=0.1, silence=0.05)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                snap = snapshot.take(wt, Path(tmp))
+                job = session.Job(wt, repo, cmd, self.box.repo, snap, Path(tmp), False)
+
+                # 1. Stalled SSH never reads stdin (blocks open_helper write of helper.py)
+                silent = Machine(name="silent", ssh="silent.example", root=str(self.box.there / "cache"))
+                t0 = time.monotonic()
+                outcome_write = session.run_on(silent, job, tight, lambda _s: None)
+                elapsed_write = time.monotonic() - t0
+                self.assertEqual(outcome_write.state, "not started")
+                self.assertIn("did not become ready", outcome_write.reason)
+                self.assertLess(elapsed_write, 3.0)
+                self.assertEqual(self.box._ssh_pids(), [])
+
+                # 2. SSH accepts helper.py + run_msg, then stalls before sending ready
+                got_run = self.box.here / "got-run-msg"
+                helper_len = len(Path(helper.__file__).read_bytes())
+                stall_script = (
+                    "import struct, sys, time\n"
+                    f"n = {helper_len}\n"
+                    "buf = bytearray()\n"
+                    "while len(buf) < n:\n"
+                    "    c = sys.stdin.buffer.read(n - len(buf))\n"
+                    "    if not c: break\n"
+                    "    buf.extend(c)\n"
+                    "hdr = sys.stdin.buffer.read(5)\n"
+                    "if len(hdr) == 5:\n"
+                    "    (length,) = struct.unpack('>I', hdr[1:5])\n"
+                    "    rem = length\n"
+                    "    while rem > 0:\n"
+                    "        c = sys.stdin.buffer.read(rem)\n"
+                    "        if not c: break\n"
+                    "        rem -= len(c)\n"
+                    f"    open({str(got_run)!r}, 'w').write('ok')\n"
+                    "time.sleep(60)\n"
+                )
+                spawned: list[subprocess.Popen[bytes]] = []
+
+                def _open_stalling_before_ready(
+                    _m: Machine, _mode: str, *, service=(), on_spawn=None
+                ) -> subprocess.Popen[bytes]:
+                    p = subprocess.Popen(
+                        [sys.executable, "-c", stall_script],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                    )
+                    spawned.append(p)
+                    if on_spawn is not None:
+                        on_spawn(p)
+                    assert p.stdin is not None
+                    p.stdin.write(Path(helper.__file__).read_bytes())
+                    p.stdin.flush()
+                    return p
+
+                t1 = time.monotonic()
+                with mock.patch.object(
+                    machine, "open_helper", side_effect=_open_stalling_before_ready
+                ):
+                    outcome_ready = session.run_on(cfg.machines[0], job, tight, lambda _s: None)
+                elapsed_ready = time.monotonic() - t1
+
+                self.assertEqual(outcome_ready.state, "not started")
+                self.assertIn("did not become ready", outcome_ready.reason)
+                self.assertLess(elapsed_ready, 3.0)
+                self.assertTrue(got_run.exists(), "child should have received helper.py and run_msg")
+                self.assertEqual(len(spawned), 1)
+                self.assertIsNotNone(spawned[0].poll(), "stalled child process must be terminated")
+
 
 if __name__ == "__main__":
     unittest.main()
