@@ -470,6 +470,140 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(rc, 128 + int(signal.SIGTERM))
         mock_here_run.assert_not_called()
 
+    def test_fallback_records_live_local_slot_state(self) -> None:
+        lock_path = self.box.here / ".local" / "state" / "build-forge" / "slot.lock"
+        holder = FileLock(str(lock_path))
+        self.addCleanup(holder.release)
+        unfit_machine = config.Machine(
+            name="far", ssh="unreachable.example", root=str(self.box.there / "cache")
+        )
+        unfit_probe = [machine.Probe(machine=unfit_machine, error="Connection timed out")]
+
+        orig_cwd = os.getcwd()
+        os.chdir(self.box.repo)
+        try:
+            env = {
+                "HOME": str(self.box.here),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+            }
+            # Case A: slot was busy in Step 2, freed during probing -> Step 5 acquires it (slot=False)
+            self.box.config(machines=[{"name": "far", "ssh": "unreachable.example"}])
+            self.assertTrue(holder.acquire(wait=0))
+
+            def _probe_releases_slot(*_args: object, **_kwargs: object) -> list[machine.Probe]:
+                holder.release()
+                return unfit_probe
+
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch.object(machine, "probe_all", side_effect=_probe_releases_slot),
+                mock.patch.object(cli, "_run_here", return_value=0),
+                mock.patch("sys.stderr", io.StringIO()),
+            ):
+                rc_a = cli.main(list(BUILD), timing=FAST)
+            self.assertEqual(rc_a, 0)
+
+            # Case B: keep_first=False, slot free in Step 2, becomes busy during probing -> Step 5 overlaps (slot=True)
+            self.box.config(
+                local={"keep_first": False},
+                machines=[{"name": "far", "ssh": "unreachable.example"}],
+            )
+
+            def _probe_takes_slot(*_args: object, **_kwargs: object) -> list[machine.Probe]:
+                self.assertTrue(holder.acquire(wait=0))
+                return unfit_probe
+
+            try:
+                with (
+                    mock.patch.dict(os.environ, env),
+                    mock.patch.object(machine, "probe_all", side_effect=_probe_takes_slot),
+                    mock.patch.object(cli, "_run_here", return_value=0),
+                    mock.patch("sys.stderr", io.StringIO()),
+                ):
+                    rc_b = cli.main(list(BUILD), timing=FAST)
+            finally:
+                holder.release()
+            self.assertEqual(rc_b, 0)
+        finally:
+            os.chdir(orig_cwd)
+
+        records = [json.loads(line) for line in self.journal.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(records), 2)
+        self.assertEqual((records[0]["where"], records[0]["slot"]), ("here", False))
+        self.assertEqual((records[1]["where"], records[1]["slot"]), ("here", True))
+
+    def test_snapshot_failure_distinguishes_unsupported_from_git_error_without_duplicate_line(self) -> None:
+        fit_probe = [
+            machine.Probe(
+                machine=config.Machine(
+                    name="laptop",
+                    ssh="laptop.example",
+                    root=str(self.box.there / "cache"),
+                    max_load=1000,
+                ),
+                load=0.2,
+                cpus=12,
+                memory_gib=42.0,
+                disk_gib=500.0,
+                slots_free=1,
+                git="2.45.0",
+            )
+        ]
+        orig_cwd = os.getcwd()
+        os.chdir(self.box.repo)
+        try:
+            env = {
+                "HOME": str(self.box.here),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+            }
+            for exc, expected_label, forbidden_label in (
+                (snapshot.Unsupported("sparse checkout"), "snapshot unsupported: sparse checkout", "snapshot failed:"),
+                (worktree.GitError("fatal: bad object"), "snapshot failed: fatal: bad object", "snapshot unsupported:"),
+            ):
+                with self.subTest(exc=type(exc).__name__):
+                    stderr_buf = io.StringIO()
+                    with (
+                        mock.patch.dict(os.environ, env),
+                        self.box.busy_here(),
+                        mock.patch.object(machine, "probe_all", return_value=fit_probe),
+                        mock.patch.object(snapshot, "take", side_effect=exc),
+                        mock.patch.object(cli, "_run_here", return_value=0),
+                        mock.patch("sys.stderr", stderr_buf),
+                    ):
+                        rc = cli.main(list(BUILD), timing=FAST)
+                    err = stderr_buf.getvalue()
+                    self.assertEqual(rc, 0)
+                    self.assertIn(f"remote-run: running here: {expected_label}", err)
+                    self.assertNotIn(forbidden_label, err)
+                    self.assertNotIn("cannot snapshot worktree", err)
+                    self.assertEqual(err.count(str(exc)), 1)
+        finally:
+            os.chdir(orig_cwd)
+
+    def test_status_prints_question_mark_for_null_code(self) -> None:
+        self.journal.parent.mkdir(parents=True, exist_ok=True)
+        self.journal.write_text(
+            json.dumps(
+                {
+                    "time": None,
+                    "where": None,
+                    "tasks": ["build"],
+                    "code": None,
+                    "run_sec": None,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.journal.chmod(0o600)
+        status = self.box.run("status")
+        self.assertEqual(status.returncode, 0)
+        self.assertIn("build", status.stdout)
+        self.assertIn("exit ?", status.stdout)
+        self.assertNotIn("exit None", status.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -68,7 +68,8 @@ def _print_recent_runs() -> None:
             tasks_text = " ".join(str(task) for task in raw_tasks)
         else:
             tasks_text = "-"
-        code = entry.get("code", "?")
+        raw_code = entry.get("code")
+        code = "?" if raw_code is None else raw_code
         run_sec = entry.get("run_sec")
         if (
             isinstance(run_sec, (int, float))
@@ -710,9 +711,10 @@ def main(argv: Sequence[str] | None = None, *, timing: Timing = Timing()) -> int
             snap: snapshot.Snapshot | None = None
             try:
                 snap = snapshot.take(wt, snap_store)
-            except (snapshot.Unsupported, worktree.GitError) as exc:
-                _say(f"cannot snapshot worktree: {exc}")
+            except snapshot.Unsupported as exc:
                 fallback_reason = f"snapshot unsupported: {exc}"
+            except worktree.GitError as exc:
+                fallback_reason = f"snapshot failed: {exc}"
 
             if snap is not None:
                 for probe_res in candidates:
@@ -785,7 +787,7 @@ def main(argv: Sequence[str] | None = None, *, timing: Timing = Timing()) -> int
                 fallback_reason = "no machine could start the run"
 
     # Step 5: Automatic fallback here (try acquiring local slot in case it freed up meanwhile)
-    code, _, run_sec = _run_here_with_optional_slot(
+    code, slot_was_busy, run_sec = _run_here_with_optional_slot(
         cfg.local.lock,
         command,
         cwd,
@@ -801,7 +803,7 @@ def main(argv: Sequence[str] | None = None, *, timing: Timing = Timing()) -> int
         where="here",
         reason=fallback_reason,
         skipped=skipped,
-        slot=slot_busy,
+        slot=slot_was_busy,
         transfer_sec=total_transfer_sec,
         run_sec=run_sec,
         code=code,
