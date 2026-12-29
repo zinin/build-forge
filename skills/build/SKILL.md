@@ -59,7 +59,7 @@ Pass the user's requested task in the prompt. Examples:
 - User says "build" (no obvious stack) → prompt: "Build the project"
 - User says "run tests" (no obvious stack) → prompt: "Run tests"
 
-The runner will auto-detect the project stack. If you know the stack from context, include it in the prompt for faster execution.
+The runner will auto-detect the project stack. If you know the stack from context, include it in the prompt for faster execution. If project rules or a hook name `remote-run`, keep `remote-run` in the command passed to the build-runner (for example, `remote-run -- ./gradlew build`).
 
 **Do not run ANY build/test/lint/type-check command directly when a subagent mechanism is available — always delegate via Step 1. This includes not only the tools listed above, but also vue-tsc, tsc, eslint, prettier, cargo, and any other command whose purpose is building, testing, linting, or verifying code.**
 
@@ -80,8 +80,9 @@ The runner will auto-detect the project stack. If you know the stack from contex
 2. Recommended Action `run daemon recovery procedure first` (lock owner alive, or an orphaned background build) — run the Daemon Recovery Procedure below, then dispatch ONE retry.
 3. If the retry fails with another INFRASTRUCTURE FAILURE — stop and report to the user; do not loop.
 4. Malformed report (INFRASTRUCTURE FAILURE without a recognizable Recommended Action) — treat as BUILD FAILED; never run daemon recovery on uncertain grounds.
+5. If the build ran on another machine (`remote-run: running on "<machine>"` in the report), never run the Daemon Recovery Procedure for it, even when the user says the build is stuck: `gradlew --stop` would abort the heavy run that stayed on this machine and leave the remote one alone. To stop a remote run, stop its `remote-run` command.
 
-**User reports a stuck/hung Gradle build** — run the Daemon Recovery Procedure directly; it does not require a prior agent report.
+**User reports a stuck/hung Gradle build** — when `remote-run` is in use, check the running build's output first: if it shows `remote-run: running on "<machine>"`, do not run the Daemon Recovery Procedure (stop its `remote-run` command instead); run the Daemon Recovery Procedure directly only once the build is confirmed local (it does not require a prior agent report).
 
 **Ktlint / Spotless format errors** (Gradle, when configured) —
 1. Dispatch new build-runner agent with `./gradlew ktlintFormat` or `./gradlew spotlessApply` (whichever plugin is configured in the project); use `gradle` instead of `./gradlew` when the project has no wrapper
@@ -113,7 +114,7 @@ The runner will auto-detect the project stack. If you know the stack from contex
 
 ## Daemon Recovery Procedure
 
-Run in the MAIN session on Unix-like hosts — the build-runner agent must never kill daemons. The commands below (`./gradlew --stop`, `jps`, `ps`, `kill`, `jstack`, and cooldown waits) are recovery commands, not build/test/lint commands: the "always delegate to build-runner" rule does NOT apply to them — run them directly, never dispatch them to build-runner. Use when an INFRASTRUCTURE FAILURE report says the lock owner is alive (or reports an orphaned background build), or when the user reports a stuck build. On Windows, run it from Git Bash or WSL; when `ps` there cannot see the Gradle process (Git Bash's `ps` lists only its own processes), skip steps 3–4 and report the owner PID to the user instead of killing it.
+Run in the MAIN session on Unix-like hosts — the build-runner agent must never kill daemons. The commands below (`./gradlew --stop`, `jps`, `ps`, `kill`, `jstack`, and cooldown waits) are recovery commands, not build/test/lint commands: the "always delegate to build-runner" rule does NOT apply to them — run them directly, never dispatch them to build-runner. Use when an INFRASTRUCTURE FAILURE report says the lock owner is alive (or reports an orphaned background build), or when the user reports a stuck build that is confirmed local (when `remote-run` is in use, check the build's output first and stop the `remote-run` command instead if it shows `remote-run: running on "<machine>"`). On Windows, run it from Git Bash or WSL; when `ps` there cannot see the Gradle process (Git Bash's `ps` lists only its own processes), skip steps 3–4 and report the owner PID to the user instead of killing it.
 
 **Harness notes:**
 - **Antigravity (`agy` CLI & App):** When terminal sandboxing is active (`BypassSandbox` is exposed), run `jps`, `./gradlew --stop`, `ps`, `kill`, and `jstack` with `BypassSandbox: true` (keeping `toolSummary` identical if retrying after a sandbox block) so host daemons outside the sandbox are visible and signalable. For the 15 s and 20 s cooldown pauses in steps 4–5, use `schedule` (one-shot timers with `DurationSeconds: 15`, `Prompt: "Continue the Daemon Recovery Procedure: check whether the owner PID survived"` and `DurationSeconds: 20`, `Prompt: "Continue the Daemon Recovery Procedure at step 6 (dispatch one retry)"`) instead of standalone shell `sleep`, and end your turn to wait for the timer wakeup.

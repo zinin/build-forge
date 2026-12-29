@@ -7,5 +7,6 @@
   "repository": "https://github.com/zinin/build-forge",
   "license": "MIT",
   "keywords": ["agent-skills", "build", "gradle", "maven", "android", "dependencies"],
-  "agents": ["./claude-agents/build-runner.md"]
+  "agents": ["./claude-agents/build-runner.md"],
+  "hooks": "./claude-hooks/hooks.json"
 }

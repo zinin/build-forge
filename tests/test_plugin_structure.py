@@ -31,6 +31,7 @@ EXPECTED_BUILD_RUNNER_TOOLS = [
     "Bash(make:*)",
     "Bash(cargo:*)",
     "Bash(rustc:*)",
+    "Bash(remote-run:*)",
     "Bash(python:*)",
     "Bash(python3:*)",
     "Bash(pytest:*)",
@@ -190,11 +191,41 @@ class TestPluginStructure(unittest.TestCase):
             (REPO_ROOT / "claude-agents" / "build-runner.md").is_file(),
             "Referenced claude-agents/build-runner.md does not exist",
         )
+        self.assertEqual(
+            claude_manifest.get("hooks"),
+            "./claude-hooks/hooks.json",
+        )
+        hooks_path = REPO_ROOT / "claude-hooks" / "hooks.json"
+        self.assertTrue(
+            hooks_path.is_file(),
+            "Referenced claude-hooks/hooks.json does not exist",
+        )
+        hooks_config = json.loads(hooks_path.read_text(encoding="utf-8"))
+        pre_tool_use = hooks_config.get("hooks", {}).get("PreToolUse")
+        self.assertIsInstance(pre_tool_use, list)
+        self.assertGreaterEqual(len(pre_tool_use), 1)
+        bash_entries = [entry for entry in pre_tool_use if entry.get("matcher") == "Bash"]
+        self.assertEqual(len(bash_entries), 1, "Expected one PreToolUse Bash hook entry")
+        bash_hooks = bash_entries[0].get("hooks", [])
+        self.assertIsInstance(bash_hooks, list)
+        self.assertGreaterEqual(len(bash_hooks), 1)
+        self.assertEqual(bash_hooks[0].get("type"), "command")
+        self.assertEqual(bash_hooks[0].get("timeout"), 10)
+        self.assertIn("remote-run", bash_hooks[0].get("command", ""))
+        # Antigravity reads hooks.json from the plugin root, in a format of its own
+        (agy_group,) = json.loads((REPO_ROOT / "hooks.json").read_text(encoding="utf-8")).values()
+        self.assertEqual([entry["matcher"] for entry in agy_group["PreToolUse"]], ["run_command"])
 
     def test_no_root_agents_dir(self):
         self.assertFalse(
             (REPO_ROOT / "agents").exists(),
             "Root agents/ directory must be removed for Antigravity compatibility",
+        )
+
+    def test_no_root_hooks_dir(self):
+        self.assertFalse(
+            (REPO_ROOT / "hooks").exists(),
+            "Root hooks/ directory must not exist for Antigravity compatibility",
         )
 
     def test_claude_agent_frontmatter_and_body_sync(self):
@@ -309,6 +340,15 @@ class TestPluginStructure(unittest.TestCase):
         self.assertIn("--console=plain", text)
         self.assertIn("`-B`", text)
 
+        # Commands run through remote-run
+        for marker in (
+            "remote-run: exit",
+            'remote-run: running on "',
+            "Exit code 75",
+            "at least every 5 minutes",
+        ):
+            self.assertIn(marker, text)
+
         # Preserved stack sections and report formats
         for marker in (
             "## Gradle Stacks",
@@ -372,6 +412,10 @@ class TestPluginStructure(unittest.TestCase):
         # Harness-agnostic limitation wording
         self.assertNotIn("other Claude sessions", text)
         self.assertIn("other agent sessions", text)
+
+        # remote-run guidance
+        self.assertIn('remote-run: running on "', text)
+        self.assertIn("never run the Daemon Recovery Procedure for it", text)
 
     def test_all_skills_frontmatter_match_directory_name(self):
         skills_dir = REPO_ROOT / "skills"
@@ -575,6 +619,11 @@ class TestPluginStructure(unittest.TestCase):
             "~/.agents/skills/",
             "claude-agents/build-runner.md",
             "skills/build/references/build-runner.md",
+            "Bash(remote-run:*)",
+            '"autoMode"',
+            "remote.example.toml",
+            "remote-run status",
+            "command(remote-run)",
         ):
             self.assertIn(marker, readme, "Missing %r in README.md" % (marker,))
 
