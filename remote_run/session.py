@@ -754,7 +754,7 @@ def run_on(
             except (BrokenPipeError, OSError):
                 pass
             try:
-                proc.wait(timeout=max(5.0, timing.stop_wait))
+                proc.wait(timeout=max(5.0, timing.stop_wait, timing.silence * 2.0))
             except subprocess.TimeoutExpired:
                 _terminate_proc(proc)
             clean_exit = True

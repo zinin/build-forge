@@ -952,6 +952,23 @@ class TreeTests(unittest.TestCase):
             self.assertEqual(touched, set())
             helper._gc_auto_bares({bare}, st.root)
 
+    def test_gc_auto_bares_passes_timeout_and_handles_timeout_expired(self) -> None:
+        st = self.store("gc-timeout")
+        bare = st.bare("")
+        seen_timeouts: list[object] = []
+
+        def _timeout_gc(*args: object, **kwargs: object) -> object:
+            seen_timeouts.append(kwargs.get("timeout"))
+            raise subprocess.TimeoutExpired(["git", "gc"], 12.0)
+
+        with mock.patch.object(helper, "_git_proc", side_effect=_timeout_gc):
+            helper._gc_auto_bares({bare}, st.root, timeout=12.0)
+        self.assertEqual(len(seen_timeouts), 1)
+        self.assertIsInstance(seen_timeouts[0], float)
+        assert isinstance(seen_timeouts[0], float)
+        self.assertGreater(seen_timeouts[0], 0.0)
+        self.assertLessEqual(seen_timeouts[0], 12.0)
+
     def test_run_mode_unhandled_exception_exits_nonzero_and_prints_traceback(self) -> None:
         script = (
             "import json, struct, sys\n"

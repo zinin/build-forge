@@ -660,6 +660,7 @@ def _git_proc(
     cwd: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
     input: Optional[bytes] = None,
+    timeout: Optional[float] = None,
 ) -> subprocess.CompletedProcess:
     base_env: Mapping[str, str] = os.environ if env is None else env
     strip = _local_git_env_vars(base_env)
@@ -668,11 +669,11 @@ def _git_proc(
     if input is None:
         return subprocess.run(
             ["git", *args], cwd=cwd, env=clean_env, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False,
         )
     return subprocess.run(
         ["git", *args], cwd=cwd, env=clean_env, input=input,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False,
     )
 
 
@@ -888,18 +889,31 @@ def _gc_auto_bares(
     within: str,
     *,
     env: Optional[Mapping[str, str]] = None,
+    timeout: Optional[float] = None,
 ) -> None:
+    gc_deadline: Optional[float] = (
+        time.monotonic() + max(0.0, timeout) if timeout is not None else None
+    )
     for bare_dir in sorted(bares):
         try:
             _assert_strictly_inside(bare_dir, within)
         except ValueError:
             continue
         if os.path.isdir(bare_dir):
+            call_timeout: Optional[float] = None
+            if gc_deadline is not None:
+                call_timeout = gc_deadline - time.monotonic()
+                if call_timeout <= 0:
+                    break
             # In the foreground: systemd stops everything the service leaves behind, a background gc too
             foreground = ["-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false"]
             try:
-                _git_proc([*foreground, "--git-dir=" + bare_dir, "gc", "--auto", "-q"], env=env)
-            except OSError:
+                _git_proc(
+                    [*foreground, "--git-dir=" + bare_dir, "gc", "--auto", "-q"],
+                    env=env,
+                    timeout=call_timeout,
+                )
+            except (OSError, subprocess.TimeoutExpired):
                 continue
 
 
@@ -2268,7 +2282,11 @@ def _run_mode() -> None:
             except OSError:
                 pass
         if bares and store is not None:
-            _gc_auto_bares(set(bares.values()), store.root, env=setup_env)
+            gc_timeout = max(
+                1.0,
+                min(max(1.0, deadline - time.monotonic()), max(5.0, silence_val * 2.0)),
+            )
+            _gc_auto_bares(set(bares.values()), store.root, env=setup_env, timeout=gc_timeout)
     finally:
         _stop_watching()
         watchdog_thread.join(timeout=0.2)

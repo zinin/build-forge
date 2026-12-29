@@ -1351,6 +1351,62 @@ class SecretEnvFilterTests(unittest.TestCase):
             self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
             self.assertEqual(box.calls(), [str(box.tree())])
 
+    def test_finish_on_end_waits_for_max_of_five_stop_wait_and_double_silence(self) -> None:
+        from remote_run.timing import Timing
+
+        wt = worktree.Worktree(root=Path("/tmp/wt-gc"), common_dir=Path("/tmp/wt-gc/.git"))
+        repo = config.Repo(path=wt.root)
+        cmd = commands.Command(tool="gradle", argv=("./gradlew", "build"), program="gradlew")
+        part = snapshot.Part(path="", commit="a" * 40, head="a" * 40, source=wt.root)
+        job = session.Job(wt, repo, cmd, wt.root, snapshot.Snapshot((part,), ()), Path("/tmp/store"), False)
+        mach = Machine(name="laptop", ssh="laptop.example", root="~/cache")
+
+        for timing_cfg, expected_wait in (
+            (Timing(), 120.0),
+            (FAST, 5.0),
+            (replace(FAST, stop_wait=20.0, silence=1.5), 20.0),
+        ):
+            with self.subTest(expected_wait=expected_wait):
+                out_buf = io.BytesIO()
+                writer = helper.Channel(io.BytesIO(), out_buf)
+                writer.send_json({"type": "ready", "tree_dir": "/remote/tree", "bares": {"": "/r/root.git"}})
+                writer.send_json({"type": "prepared"})
+                writer.send_json({"type": "started"})
+                writer.send_json({"type": "exit", "code": 0})
+                writer.send_json({"type": "end"})
+                out_buf.seek(0)
+                wait_timeouts: list[float | None] = []
+
+                class _FakeProc:
+                    def __init__(self) -> None:
+                        self.stdin = io.BytesIO()
+                        self.stdout = out_buf
+                        self.stderr = io.BytesIO()
+                        self.returncode: int | None = 0
+
+                    def poll(self) -> int | None:
+                        return self.returncode
+
+                    def terminate(self) -> None:
+                        pass
+
+                    def kill(self) -> None:
+                        pass
+
+                    def wait(self, timeout: float | None = None) -> int:
+                        wait_timeouts.append(timeout)
+                        return 0
+
+                with (
+                    mock.patch.object(helper, "toolchain", return_value=None),
+                    mock.patch.object(machine, "open_helper", return_value=_FakeProc()),
+                    mock.patch.object(snapshot, "push"),
+                ):
+                    outcome = session.run_on(mach, job, timing_cfg, lambda _s: None)
+
+                self.assertEqual((outcome.state, outcome.code), ("finished", 0))
+                self.assertEqual(wait_timeouts, [expected_wait])
+
 
 if __name__ == "__main__":
     unittest.main()
