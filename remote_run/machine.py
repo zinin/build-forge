@@ -368,10 +368,10 @@ def unfit_reason(probe: Probe) -> str | None:
         return f"git {probe.git} is older than 2.41"
     if probe.discharging:
         return "running on battery"
-    if probe.slots_free <= 0:
-        return "no free slot"
     if probe.tree_busy:
         return "worktree is already busy"
+    if probe.slots_free <= 0:
+        return "no free slot"
     if not probe.java_ok:
         return "JAVA_HOME is missing on the machine"
     cpus = max(probe.cpus, 1)

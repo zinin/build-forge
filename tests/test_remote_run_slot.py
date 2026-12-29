@@ -107,6 +107,7 @@ class SlotTests(unittest.TestCase):
         self.assertEqual(custom_lock.read_text(encoding="utf-8"), "herdr-owner\n")
 
     def test_heavy_run_when_slot_is_busy_does_not_disturb_existing_holder(self) -> None:
+        self.box.config(machines=[])
         with self.box.busy_here():
             self.assertTrue(self.box.slot_taken())
             r = self.box.run("--", "./gradlew", "build")

@@ -1,0 +1,475 @@
+from __future__ import annotations
+
+import io
+import json
+import os
+import signal
+import stat
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from remote_run import cli, config, machine, session, snapshot, worktree
+from remote_run.helper import FileLock
+from tests.remote_fakes import FAST, Sandbox
+
+BUILD = ("--", "./gradlew", "build")
+
+
+class FlowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.box = Sandbox()
+        self.addCleanup(self.box.close)
+        self.box.config()
+        self.box.write("marker", "ok")
+        self.journal = self.box.here / ".local" / "state" / "build-forge" / "remote-run.jsonl"
+
+    def unlist_repository(self) -> None:
+        self.box.config(repo={"path": str(self.box.here / "other-repo")})
+
+    # --- 10 prescribed tests from Task 9 brief (verbatim) ---
+
+    def test_first_stays_and_second_leaves(self) -> None:
+        self.assertIn("running here", self.box.run(*BUILD).stderr)
+        with self.box.busy_here():
+            self.assertIn('running on "laptop"', self.box.run(*BUILD).stderr)
+
+    def test_what_never_leaves(self) -> None:
+        with self.box.busy_here():
+            for args in (
+                ("--", "./gradlew", "test", "--tests", "A"),
+                ("--here", "--", "./gradlew", "build"),
+            ):
+                with self.subTest(args=args):
+                    self.assertIn("running here", self.box.run(*args).stderr)
+            self.unlist_repository()
+            self.assertIn("not in the config", self.box.run(*BUILD).stderr)
+
+    def test_free_slot_is_not_enough_when_the_config_says_so(self) -> None:
+        for local in ({"keep_first": False}, {"max_load": 0}):
+            with self.subTest(local=local):
+                self.box.config(local=local)
+                self.assertIn('running on "laptop"', self.box.run(*BUILD).stderr)
+
+    def test_every_refusal_is_named_and_the_run_goes_on_here(self) -> None:
+        self.box.config(
+            repo={"before": ["false"]},
+            machines=[
+                {"name": "far", "ssh": "unreachable.example"},
+                {"name": "hot", "max_load": 0},
+                {"name": "odd"},
+            ],
+        )
+        with self.box.busy_here():
+            r = self.box.run(*BUILD)
+        self.assertEqual((r.returncode, len(self.box.calls())), (0, 1))
+        for text in ("far: ", "hot: load", '"odd" did not start: before', "running here"):
+            self.assertIn(text, r.stderr)
+
+    def test_on(self) -> None:
+        self.assertIn('running on "laptop"', self.box.run("--on", "laptop", *BUILD).stderr)
+        self.box.config(machine={"max_load": 0})
+        self.assertEqual(
+            (
+                self.box.run("--on", "laptop", *BUILD).returncode,
+                self.box.run("--on", "nobody", *BUILD).returncode,
+            ),
+            (75, 2),
+        )
+
+    def test_nothing_runs_twice_after_a_lost_connection(self) -> None:
+        self.box.write("slow", "60")
+        with self.box.busy_here():
+            p = self.box.start(*BUILD)
+            self.box.wait_for(self.box.started)
+            self.box.cut()
+            p.wait(15)
+        self.assertEqual((p.returncode, len(self.box.calls())), (75, 1))
+
+    def test_second_session_in_the_same_worktree_stays(self) -> None:
+        self.box.write("slow", "3")
+        with self.box.busy_here():
+            first = self.box.start(*BUILD)
+            self.box.wait_for(self.box.started)
+            second = self.box.run(*BUILD)
+            first.wait(15)
+        self.assertIn("worktree", second.stderr)
+        self.assertIn("running here", second.stderr)
+
+    def test_fresh_starts_from_an_empty_folder(self) -> None:
+        self.box.run("--on", "laptop", *BUILD)
+        (self.box.tree() / "build/cache").touch()
+        self.box.run("--on", "laptop", "--fresh", *BUILD)
+        self.assertFalse((self.box.tree() / "build/cache").exists())
+
+    def test_explain_runs_nothing(self) -> None:
+        with self.box.busy_here():
+            r = self.box.run("--explain", *BUILD)
+        self.assertEqual((r.returncode, self.box.calls()), (0, []))
+        self.assertIn('would run on "laptop"', r.stderr)
+
+    def test_journal_keeps_tasks_but_no_values(self) -> None:
+        self.box.run("--on", "laptop", *BUILD, "-Psecret=hunter2")
+        text = self.journal.read_text()
+        record = json.loads(text)
+        self.assertEqual(
+            (record["tasks"], record["where"], record["code"], self.journal.stat().st_mode & 0o777),
+            (["build"], "laptop", 0, 0o600),
+        )
+        self.assertNotIn("hunter2", text)
+        self.assertIn("build", self.box.run("status").stdout)
+
+    # --- Additional edge-case and regression tests ---
+
+    def test_journal_rotation_at_one_mib_and_last_spans_backup(self) -> None:
+        from remote_run import journal
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.box.here)}):
+            # Missing journal returns [] without creating any state directory or files
+            self.assertEqual(journal.last(5), [])
+            self.assertEqual(journal.last(0), [])
+            self.assertFalse(self.journal.parent.exists())
+
+            # Enforce 0o600 even under permissive umask and pre-existing loose permissions
+            self.journal.parent.mkdir(parents=True, exist_ok=True)
+            self.journal.write_text("", encoding="utf-8")
+            self.journal.chmod(0o644)
+            old_umask = os.umask(0o000)
+            try:
+                for idx in range(3):
+                    journal.append(
+                        {
+                            "time": f"2026-12-29T00:00:0{idx}Z",
+                            "repo": "r",
+                            "tree": "t",
+                            "tasks": [f"old-{idx}"],
+                            "where": "here",
+                            "reason": "local slot",
+                            "skipped": [],
+                            "slot": False,
+                            "transfer_sec": 0.0,
+                            "run_sec": 1.0,
+                            "code": 0,
+                        }
+                    )
+            finally:
+                os.umask(old_umask)
+
+            self.assertEqual(stat.S_IMODE(self.journal.stat().st_mode), 0o600)
+
+            # Pad current journal to >= 1 MiB with valid JSON lines + a corrupt line
+            filler = json.dumps({"tasks": ["pad"], "where": "here", "code": 0, "reason": "x" * 2000}) + "\n"
+            with open(self.journal, "a", encoding="utf-8") as fh:
+                fh.write("not valid json\n")
+                fh.write("[1, 2, 3]\n")
+                while self.journal.stat().st_size < 1024 * 1024:
+                    fh.write(filler)
+                fh.write(
+                    json.dumps(
+                        {
+                            "time": "2026-12-29T00:10:00Z",
+                            "tasks": ["before-rotate-1"],
+                            "where": "laptop",
+                            "code": 0,
+                        }
+                    )
+                    + "\n"
+                )
+                fh.write(
+                    json.dumps(
+                        {
+                            "time": "2026-12-29T00:10:01Z",
+                            "tasks": ["before-rotate-2"],
+                            "where": "laptop",
+                            "code": 1,
+                        }
+                    )
+                    + "\n"
+                )
+
+            # Next append rotates the >=1 MiB file to .1 and writes the new entry to fresh 0600 file
+            journal.append(
+                {
+                    "time": "2026-12-29T00:10:02Z",
+                    "repo": "r",
+                    "tree": "t",
+                    "tasks": ["after-rotate-1"],
+                    "where": "laptop",
+                    "reason": "local slot is busy",
+                    "skipped": [],
+                    "slot": True,
+                    "transfer_sec": 0.5,
+                    "run_sec": 2.0,
+                    "code": 0,
+                }
+            )
+            journal.append(
+                {
+                    "time": "2026-12-29T00:10:03Z",
+                    "repo": "r",
+                    "tree": "t",
+                    "tasks": ["after-rotate-2"],
+                    "where": "here",
+                    "reason": "local slot",
+                    "skipped": [],
+                    "slot": False,
+                    "transfer_sec": 0.0,
+                    "run_sec": 1.2,
+                    "code": 2,
+                }
+            )
+
+            backup = self.journal.with_name(self.journal.name + ".1")
+            self.assertTrue(backup.exists())
+            self.assertEqual(stat.S_IMODE(self.journal.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
+            self.assertLess(self.journal.stat().st_size, 1024 * 1024)
+
+            recent = journal.last(4)
+            self.assertEqual(
+                [item["tasks"] for item in recent],
+                [["before-rotate-1"], ["before-rotate-2"], ["after-rotate-1"], ["after-rotate-2"]],
+            )
+
+        # `remote-run status` prints only the last 5 runs (spanning rotated backup) and no `exit N`
+        status = self.box.run("status")
+        self.assertEqual(status.returncode, 0)
+        self.assertNotIn("remote-run: exit", status.stderr)
+        for token in ("before-rotate-1", "before-rotate-2", "after-rotate-1", "after-rotate-2"):
+            self.assertIn(token, status.stdout)
+        self.assertNotIn("old-0", status.stdout)
+
+    def test_light_runs_explain_and_status_do_not_write_journal(self) -> None:
+        default_lock = self.box.here / ".local" / "state" / "build-forge" / "slot.lock"
+        r_explain_free = self.box.run("--explain", *BUILD)
+        self.assertEqual((r_explain_free.returncode, self.box.calls()), (0, []))
+        self.assertIn("would run here", r_explain_free.stderr)
+        self.assertFalse(default_lock.exists(), "--explain must not create slot.lock")
+
+        self.assertEqual(self.box.run("--", "./gradlew", "test", "--tests", "A").returncode, 0)
+        self.assertEqual(self.box.run("--here", "--", "./gradlew", "test", "--tests", "A").returncode, 0)
+        self.assertEqual(self.box.calls(), [str(self.box.repo), str(self.box.repo)])
+
+        r_explain_on_fit = self.box.run("--on", "laptop", "--explain", *BUILD)
+        self.assertEqual((r_explain_on_fit.returncode, self.box.calls()), (0, [str(self.box.repo), str(self.box.repo)]))
+        self.assertIn('would run on "laptop"', r_explain_on_fit.stderr)
+
+        self.box.config(machines=[{"name": "hot", "max_load": 0}])
+        r_explain_on_unfit = self.box.run("--on", "hot", "--explain", *BUILD)
+        self.assertEqual((r_explain_on_unfit.returncode, self.box.calls()), (75, [str(self.box.repo), str(self.box.repo)]))
+        self.assertIn("hot: load", r_explain_on_unfit.stderr)
+
+        with self.box.busy_here():
+            r_explain_none = self.box.run("--explain", *BUILD)
+        self.assertEqual(r_explain_none.returncode, 0)
+        self.assertIn("hot: load", r_explain_none.stderr)
+        self.assertIn("would run here", r_explain_none.stderr)
+
+        self.assertEqual(self.box.run("status").returncode, 0)
+        self.assertFalse(self.journal.exists())
+
+    def test_unsupported_snapshot_falls_back_automatically_and_fails_75_under_on(self) -> None:
+        self.box.write(".gitattributes", "*.bin filter=lfs\n")
+        self.box.write("data.bin", b"binary")
+
+        r_on = self.box.run("--on", "laptop", *BUILD)
+        self.assertEqual((r_on.returncode, self.box.calls()), (75, []))
+        self.assertIn("filter", r_on.stderr)
+        self.assertEqual(r_on.stderr.splitlines()[-1], "remote-run: exit 75")
+
+        with self.box.busy_here():
+            r_auto = self.box.run(*BUILD)
+        self.assertEqual((r_auto.returncode, self.box.calls()), (0, [str(self.box.repo)]))
+        self.assertIn("filter", r_auto.stderr)
+        self.assertIn("running here", r_auto.stderr)
+
+        records = [json.loads(line) for line in self.journal.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(records[-1]["where"], "here")
+        self.assertTrue(records[-1]["slot"])
+
+    def test_snapshot_taken_once_across_candidates_and_sending_line_printed(self) -> None:
+        self.box.config(
+            machines=[
+                {"name": "m1", "ssh": "laptop.example"},
+                {"name": "m2", "ssh": "laptop.example"},
+            ]
+        )
+        take_calls = 0
+        real_take = snapshot.take
+
+        def _counting_take(wt: worktree.Worktree, store: Path) -> snapshot.Snapshot:
+            nonlocal take_calls
+            take_calls += 1
+            return real_take(wt, store)
+
+        run_order: list[str] = []
+
+        def _fake_run_on(
+            m: config.Machine,
+            job: session.Job,
+            timing: object,
+            say: object,
+        ) -> session.Outcome:
+            run_order.append(m.name)
+            if m.name == "m1":
+                return session.Outcome(state="not started", reason="toolchain mismatch: JDK 17")
+            return session.Outcome(state="finished", code=0, transfer_sec=0.4, run_sec=1.5)
+
+        fake_probes = [
+            machine.Probe(
+                machine=config.Machine(name="m1", ssh="laptop.example", root=str(self.box.there / "cache"), max_load=1000),
+                load=0.2,
+                cpus=12,
+                memory_gib=42.0,
+                disk_gib=500.0,
+                slots_free=1,
+                git="2.45.0",
+            ),
+            machine.Probe(
+                machine=config.Machine(name="m2", ssh="laptop.example", root=str(self.box.there / "cache"), max_load=1000),
+                load=0.4,
+                cpus=8,
+                memory_gib=32.0,
+                disk_gib=500.0,
+                slots_free=1,
+                git="2.45.0",
+            ),
+        ]
+
+        stderr_buf = io.StringIO()
+        orig_cwd = os.getcwd()
+        os.chdir(self.box.repo)
+        try:
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "HOME": str(self.box.here),
+                        "GIT_CONFIG_NOSYSTEM": "1",
+                        "GIT_CONFIG_GLOBAL": "/dev/null",
+                    },
+                ),
+                self.box.busy_here(),
+                mock.patch.object(machine, "probe_all", return_value=fake_probes),
+                mock.patch.object(snapshot, "take", side_effect=_counting_take),
+                mock.patch.object(session, "run_on", side_effect=_fake_run_on),
+                mock.patch("sys.stderr", stderr_buf),
+            ):
+                rc = cli.main(list(BUILD), timing=FAST)
+        finally:
+            os.chdir(orig_cwd)
+
+        err = stderr_buf.getvalue()
+        self.assertEqual(rc, 0)
+        self.assertEqual(take_calls, 1)
+        self.assertEqual(run_order, ["m1", "m2"])
+        self.assertIn('sending the tree to "m1": local slot is busy (load 0.2 of 12, 42 GiB memory free)', err)
+        self.assertIn('"m1" did not start: toolchain mismatch: JDK 17', err)
+        self.assertIn('sending the tree to "m2": local slot is busy (load 0.4 of 8, 32 GiB memory free)', err)
+
+        record = json.loads(self.journal.read_text(encoding="utf-8").strip())
+        self.assertEqual(record["where"], "m2")
+        self.assertTrue(record["slot"])
+        self.assertEqual(record["tasks"], ["build"])
+        self.assertTrue(any("m1" in item for item in record["skipped"]))
+
+    def test_on_works_inside_exclusive_while_automatic_stays_here(self) -> None:
+        with self.box.busy_here():
+            r_explain = self.box.run("--explain", *BUILD, env={"HERDR_REVIEW_EXCLUSIVE": "1"})
+            self.assertEqual((r_explain.returncode, self.box.calls()), (0, []))
+            self.assertIn("would run here: inside herdr-review exclusive", r_explain.stderr)
+
+            r_auto = self.box.run(*BUILD, env={"HERDR_REVIEW_EXCLUSIVE": "1"})
+            self.assertEqual(r_auto.returncode, 0)
+            self.assertIn("running here: inside herdr-review exclusive", r_auto.stderr)
+
+            r_on = self.box.run("--on", "laptop", *BUILD, env={"HERDR_REVIEW_EXCLUSIVE": "1"})
+            self.assertEqual(r_on.returncode, 0)
+            self.assertIn('running on "laptop"', r_on.stderr)
+
+        self.assertEqual(self.box.calls(), [str(self.box.repo), str(self.box.tree())])
+
+    def test_two_simultaneous_heavy_runs_split_between_here_and_laptop(self) -> None:
+        self.box.write("slow", "60")
+        first = self.box.start(*BUILD)
+        self.addCleanup(lambda: (first.terminate(), first.wait(timeout=5)) if first.poll() is None else None)
+        self.box.wait_for(self.box.started)
+        self.assertTrue(self.box.slot_taken())
+
+        # Remove slow so the second (offloaded) run completes quickly
+        (self.box.repo / "slow").unlink()
+        second = self.box.run(*BUILD)
+        first.terminate()
+        res_first = self.box.finish(first)
+
+        self.assertEqual(second.returncode, 0)
+        self.assertIn('running on "laptop"', second.stderr)
+        self.assertIn("running here: local slot", res_first.stderr)
+        self.assertEqual(self.box.calls(), [str(self.box.repo), str(self.box.tree())])
+
+        records = [json.loads(line) for line in self.journal.read_text(encoding="utf-8").splitlines()]
+        by_where = {rec["where"]: rec for rec in records}
+        self.assertIn("laptop", by_where)
+        self.assertIn("here", by_where)
+        self.assertTrue(by_where["laptop"]["slot"])
+        self.assertFalse(by_where["here"]["slot"])
+
+    def test_acquire_shared_tree_lock_signal_during_finally_restores_handlers_and_releases_lock(self) -> None:
+        lock_path = self.box.here / "trees" / "sig-finally.lock"
+        lock = FileLock(str(lock_path))
+        self.addCleanup(lock.release)
+
+        orig_handlers = {sig: signal.getsignal(sig) for sig in cli._WAIT_SIGNALS}
+        real_signal = signal.signal
+        installed_handlers: dict[int, object] = {}
+        fired = False
+
+        def _signal_with_race(sig: int, handler: object) -> object:
+            nonlocal fired
+            prev = real_signal(sig, handler)
+            if handler is not orig_handlers.get(sig):
+                installed_handlers[sig] = handler
+            elif not fired and len(cli._WAIT_SIGNALS) >= 2 and sig == cli._WAIT_SIGNALS[0]:
+                # Simulate SIGTERM arriving right after the first handler was restored in finally:
+                fired = True
+                other_sig = signal.SIGTERM if signal.SIGTERM != sig else cli._WAIT_SIGNALS[1]
+                other_handler = installed_handlers.get(other_sig)
+                if callable(other_handler):
+                    other_handler(other_sig, None)
+            return prev
+
+        try:
+            with mock.patch("remote_run.cli.signal.signal", side_effect=_signal_with_race):
+                with self.assertRaises(cli._WaitCancelled) as ctx:
+                    cli._acquire_shared_tree_lock(lock)
+        finally:
+            for sig, handler in orig_handlers.items():
+                real_signal(sig, handler)
+
+        self.assertTrue(fired)
+        expected_sig = signal.SIGTERM if signal.SIGTERM != cli._WAIT_SIGNALS[0] else cli._WAIT_SIGNALS[1]
+        self.assertEqual(ctx.exception.signum, int(expected_sig))
+        # Every signal handler must have been restored despite the signal during finally:
+        for sig, handler in orig_handlers.items():
+            self.assertEqual(signal.getsignal(sig), handler)
+        # Lock must have been released so an exclusive acquirer succeeds immediately:
+        probe_lock = FileLock(str(lock_path))
+        self.addCleanup(probe_lock.release)
+        self.assertTrue(probe_lock.acquire(shared=False, wait=0))
+        probe_lock.release()
+
+        # Verify _run_here handles _WaitCancelled cleanly and does not execute here.run
+        with (
+            mock.patch.dict(os.environ, {"HOME": str(self.box.here)}),
+            mock.patch.object(cli, "_acquire_shared_tree_lock", side_effect=cli._WaitCancelled(signal.SIGTERM)),
+            mock.patch.object(cli.here, "run") as mock_here_run,
+        ):
+            wt = worktree.find(self.box.repo)
+            cmd = cli.commands.resolve(["./gradlew", "build"], self.box.repo, self.box.repo)
+            rc = cli._run_here(cmd, self.box.repo, wt, timing=FAST)
+        self.assertEqual(rc, 128 + int(signal.SIGTERM))
+        mock_here_run.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

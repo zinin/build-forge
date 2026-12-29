@@ -442,7 +442,23 @@ class SessionTests(unittest.TestCase):
         self.box.config(machine={"env": {"JAVA_HOME": str(self.box.there / "missing-jdk")}})
         r = self.on()
         self.assertEqual((r.returncode, self.box.calls()), (75, []))
-        self.assertRegex(r.stderr, r'"laptop" did not start: .*java')
+        self.assertRegex(r.stderr, r"laptop: .*JAVA_HOME")
+
+        # Also verify helper.toolchain refuses missing JAVA_HOME directly if it vanishes after probe
+        with self.box.path_env():
+            cfg = config.load()
+            assert cfg is not None
+            wt = worktree.find(self.box.repo)
+            assert wt is not None
+            repo = cfg.repo_for(wt)
+            assert repo is not None
+            cmd = commands.resolve(["./gradlew", "build"], self.box.repo, wt.root)
+            with tempfile.TemporaryDirectory() as tmp:
+                snap = snapshot.take(wt, Path(tmp))
+                job = session.Job(wt, repo, cmd, self.box.repo, snap, Path(tmp), False)
+                outcome = session.run_on(cfg.machines[0], job, FAST, lambda _s: None)
+        self.assertEqual((outcome.state, self.box.calls()), ("not started", []))
+        self.assertIn("java", outcome.reason.lower())
 
     def test_disconnect_after_exit_still_returns_finished(self) -> None:
         with self.box.path_env():
